@@ -14,6 +14,9 @@ use muda::{
     accelerator::{Accelerator, Code, Modifiers},
     CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_foundation::NSString;
 
 /// 系统菜单项激活后映射的动作（由 `MistTermApp` 执行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,13 +673,24 @@ impl NativeAppMenu {
         // #519：只有 egui 侧本该处理 ⌘⌥T 时才把加速键挂在菜单项上。
         // 弹窗/输入框吃键时摘掉，按键就回到窗口，被 `global_shortcuts_blocked` 挡住，
         // 不会出现「表单里按 ⌘⌥T 又开一个本机终端」。菜单项本身保持可点。
-        if self.local_shell_accel_armed != local_shell_shortcut_armed {
-            let accel = local_shell_shortcut_armed.then(|| {
-                Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::KeyT)
-            });
-            if self.local_shell.set_accelerator(accel).is_ok() {
-                self.local_shell_accel_armed = local_shell_shortcut_armed;
+        //
+        // muda 0.19 的 `set_accelerator(None)` 只更新内部字段，不会调用
+        // `NSMenuItem.setKeyEquivalent("")`，系统菜单仍会匹配 ⌘⌥T。
+        // 摘掉时必须再清一次真正的 NSMenuItem。
+        if local_shell_shortcut_armed {
+            if !self.local_shell_accel_armed {
+                let accel = Some(Accelerator::new(
+                    Some(Modifiers::SUPER | Modifiers::ALT),
+                    Code::KeyT,
+                ));
+                if self.local_shell.set_accelerator(accel).is_ok() {
+                    self.local_shell_accel_armed = true;
+                }
             }
+        } else {
+            let _ = self.local_shell.set_accelerator(None);
+            clear_nsmenu_item_key_equivalent(menu::labels(lang).local_shell);
+            self.local_shell_accel_armed = false;
         }
     }
 
@@ -689,6 +703,54 @@ impl NativeAppMenu {
         }
         out
     }
+}
+
+/// 清掉「本机终端」菜单项上的 ⌘⌥T。
+///
+/// muda 0.19 在 `set_accelerator(None)` 时不会改 NSMenuItem 的 keyEquivalent，
+/// AppKit 仍会在窗口层把按键当成菜单加速键吃掉。
+fn clear_nsmenu_item_key_equivalent(item_title: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return;
+    };
+    let _ = clear_matching_key_equivalent(&main_menu, item_title);
+}
+
+fn clear_matching_key_equivalent(menu: &NSMenu, item_title: &str) -> bool {
+    let cmd_option = NSEventModifierFlags::Command | NSEventModifierFlags::Option;
+    let empty = NSString::from_str("");
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else {
+            continue;
+        };
+        if nsmenu_item_needs_accel_cleared(&item, item_title, cmd_option) {
+            item.setKeyEquivalent(&empty);
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+            return true;
+        }
+        if let Some(submenu) = item.submenu() {
+            if clear_matching_key_equivalent(&submenu, item_title) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn nsmenu_item_needs_accel_cleared(
+    item: &NSMenuItem,
+    item_title: &str,
+    cmd_option: NSEventModifierFlags,
+) -> bool {
+    if item.title().to_string() == item_title {
+        return true;
+    }
+    item.keyEquivalent().to_string().eq_ignore_ascii_case("t")
+        && item.keyEquivalentModifierMask().contains(cmd_option)
 }
 
 fn build_theme_submenu(
