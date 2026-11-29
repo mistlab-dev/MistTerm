@@ -1067,9 +1067,15 @@ impl MistTermApp {
                     crate::i18n::UiLanguage::En => format!("Directory: {shown_path}"),
                     crate::i18n::UiLanguage::Zh => format!("目录：{shown_path}"),
                 };
+                // 单文件上限当前不可配（默认来自 session_logger 的常量），
+                // 别让只读标签看起来像坏掉的输入框：写清这是固定策略。
                 let cap_line = match crate::i18n::language(ctx) {
-                    crate::i18n::UiLanguage::En => format!("Max {mb} MB per file"),
-                    crate::i18n::UiLanguage::Zh => format!("单文件上限 {mb} MB"),
+                    crate::i18n::UiLanguage::En => {
+                        format!("Fixed: {mb} MB per file, then rolls to a new file")
+                    }
+                    crate::i18n::UiLanguage::Zh => {
+                        format!("固定策略：单文件 {mb} MB，超出后滚动新文件")
+                    }
                 };
                 ui.label(
                     RichText::new(dir_line)
@@ -1205,11 +1211,16 @@ impl MistTermApp {
                         crate::i18n::tr(ctx, "Not configured", "未配置").to_owned()
                     }
                     crate::core::VaultAuthSettings::Token => {
-                        crate::i18n::tr(ctx, "Token (Keychain)", "令牌（存系统钥匙串）").to_owned()
+                        crate::i18n::tr(ctx, "Token (local secure storage)", "令牌（存本机安全存储）")
+                            .to_owned()
                     }
                     crate::core::VaultAuthSettings::AppRole => {
-                        crate::i18n::tr(ctx, "AppRole (Keychain)", "AppRole（存系统钥匙串）")
-                            .to_owned()
+                        crate::i18n::tr(
+                            ctx,
+                            "AppRole (local secure storage)",
+                            "AppRole（存本机安全存储）",
+                        )
+                        .to_owned()
                     }
                 };
                 crate::ui::chrome::form_combo(ui, theme, "pref_vault_auth", auth_label, pref_w, |ui| {
@@ -1223,12 +1234,16 @@ impl MistTermApp {
                                 crate::i18n::tr(ctx, "Not configured", "未配置")
                             }
                             crate::core::VaultAuthSettings::Token => {
-                                crate::i18n::tr(ctx, "Token (Keychain)", "令牌（存系统钥匙串）")
+                                crate::i18n::tr(
+                                    ctx,
+                                    "Token (local secure storage)",
+                                    "令牌（存本机安全存储）",
+                                )
                             }
                             crate::core::VaultAuthSettings::AppRole => crate::i18n::tr(
                                 ctx,
-                                "AppRole (Keychain)",
-                                "AppRole（存系统钥匙串）",
+                                "AppRole (local secure storage)",
+                                "AppRole（存本机安全存储）",
                             ),
                         };
                         if ui.selectable_label(auth == v, label).clicked() {
@@ -1272,19 +1287,35 @@ impl MistTermApp {
                         && !self.pref_vault_token_draft.is_empty()
                     {
                         self.app_settings.vault.auth = crate::core::VaultAuthSettings::Token;
-                        let _ = crate::core::HashiCorpVaultClient::save_token_to_keyring(
-                            &self.pref_vault_token_draft,
-                        );
                         let _ = self.app_settings.save();
-                        self.pref_vault_token_draft.clear();
-                        self.notify_success(
-                            crate::i18n::tr(
-                                ctx,
-                                "Vault token saved to keychain",
-                                "令牌已保存到钥匙串",
-                            )
-                            .to_string(),
-                        );
+                        // 保存结果要区分成功/失败：原先 `let _ = …` 后无条件报成功，
+                        // 钥匙串不可用时用户会以为已经存好了。
+                        match crate::core::HashiCorpVaultClient::save_token_to_keyring(
+                            &self.pref_vault_token_draft,
+                        ) {
+                            Ok(()) => {
+                                self.pref_vault_token_draft.clear();
+                                self.notify_success(
+                                    crate::i18n::tr(
+                                        ctx,
+                                        "Vault token saved to local secure storage",
+                                        "令牌已保存到本机安全存储",
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            Err(e) => {
+                                self.notify_error(format!(
+                                    "{} {}",
+                                    crate::i18n::tr(
+                                        ctx,
+                                        "Could not save the Vault token:",
+                                        "Vault 令牌保存失败：",
+                                    ),
+                                    e
+                                ));
+                            }
+                        }
                     }
                     if crate::ui::chrome::panel_action_icon_button(
                         ui,
@@ -1356,11 +1387,7 @@ impl MistTermApp {
                     RichText::new(crate::ui::cloud_sync_panel::cjk_wrap_lines(
                         ui,
                         theme,
-                        crate::i18n::tr(
-                            ctx,
-                            "Audit log: keeps a local record of what was run and when, so you can trace things afterwards. It only records events — it does not block your actions.",
-                            "操作审计：把执行过什么、什么时候执行的记录下来，便于事后追查。它只记录事件，不会拦截你的操作。",
-                        ),
+                        crate::i18n::audit_summary(ctx),
                         crate::ui::cloud_sync_panel::AUDIT_ZH_PHRASES,
                         ui.available_width(),
                     ))
@@ -1429,7 +1456,7 @@ impl MistTermApp {
                     RichText::new(crate::i18n::tr(
                         ctx,
                         "When team audit is on, Enter uses the same local block/confirm/allow check as snippets and records one local audit entry. Off: Enter is sent immediately. Without a team login, typing is unchanged.",
-                        "团队审计生效时，回车与片段一样先做本地拦截/确认/放行，并记一条本地审计。关闭后回车立即发出。未登录团队时，打字行为不变。",
+                        "团队审计开启时，回车与片段一样先做本地确认再发送，并记一条本地审计；关闭后回车立即发出。未登录团队时，打字行为不变。",
                     ))
                     .size(theme.font_size_small())
                     .color(text_low),
