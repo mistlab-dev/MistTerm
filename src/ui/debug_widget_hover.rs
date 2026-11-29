@@ -195,6 +195,17 @@ fn menu_text_overlay_label(title: &str, hit: Rect, text_rect: Option<Rect>) -> S
     }
 }
 
+/// Anchor for the printed `hit-text` label, in client-area logical points.
+///
+/// Top-level menu hits often have `hit.min.y == 0`. Aligning `LEFT_BOTTOM` at
+/// `hit.min` would draw the numbers above the client area, where the system
+/// title bar clips them. Place the label with `LEFT_TOP` just below the hit
+/// rect instead, and never at a negative y.
+fn menu_text_overlay_label_anchor(hit: Rect) -> (Pos2, Align2) {
+    let y = hit.max.y.max(0.0);
+    (Pos2::new(hit.min.x, y), Align2::LEFT_TOP)
+}
+
 /// Stroke each top-level in-window menu button's hit rect and the galley that
 /// `menu_button` already painted. Does not allocate or change the button's
 /// layout or hit area. `font_size` is unused; kept so call sites stay stable.
@@ -231,9 +242,10 @@ pub fn stroke_top_level_menu_button(
             StrokeKind::Outside,
         );
     }
+    let (label_pos, label_align) = menu_text_overlay_label_anchor(hit);
     painter.debug_text(
-        hit.min,
-        Align2::LEFT_BOTTOM,
+        label_pos,
+        label_align,
         COLOR_MENU_HIT,
         menu_text_overlay_label(text, hit, text_rect),
     );
@@ -316,9 +328,9 @@ pub fn paint_hover_and_hud(ctx: &egui::Context) {
 mod tests {
     use super::{
         find_painted_menu_text_rect, find_painted_menu_text_rect_in_ui, hit_minus_text_left,
-        is_enabled_value, menu_text_overlay_label, PaintedText,
+        is_enabled_value, menu_text_overlay_label, menu_text_overlay_label_anchor, PaintedText,
     };
-    use eframe::egui::{self, Color32, FontId, Pos2, Rect};
+    use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect};
 
     #[test]
     fn on_values() {
@@ -405,6 +417,32 @@ mod tests {
         let present = menu_text_overlay_label("视图", hit, Some(rect_xywh(80.0, 10.0, 28.0, 16.0)));
         assert!(present.contains("text_left=80.0"), "{present}");
         assert!(present.contains("hit-text=-70.0"), "{present}");
+    }
+
+    #[test]
+    fn menu_text_overlay_label_is_drawn_below_hit_not_clipped_by_title_bar() {
+        // Top-level menu bar: hit.top is the top of the client area.
+        let hit = rect_xywh(48.0, 0.0, 40.0, 32.0);
+        let (pos, align) = menu_text_overlay_label_anchor(hit);
+        assert_eq!(align, Align2::LEFT_TOP);
+        assert!((pos.x - hit.min.x).abs() < f32::EPSILON);
+        assert!((pos.y - hit.max.y).abs() < f32::EPSILON);
+        assert!(
+            pos.y >= 0.0,
+            "label must stay in the client area, got y={}",
+            pos.y
+        );
+        // The previous placement (LEFT_BOTTOM @ hit.min) drew at y<=0 and was
+        // clipped by the system title bar, so printed hit-text was invisible.
+        assert!(
+            !(align == Align2::LEFT_BOTTOM && pos == hit.min),
+            "must not place the label LEFT_BOTTOM at hit.min"
+        );
+        // A second item further right still anchors under its own hit box.
+        let help = rect_xywh(400.0, 0.0, 40.0, 32.0);
+        let (help_pos, _) = menu_text_overlay_label_anchor(help);
+        assert!((help_pos.x - help.min.x).abs() < f32::EPSILON);
+        assert!(help_pos.x > pos.x);
     }
 
     #[test]
