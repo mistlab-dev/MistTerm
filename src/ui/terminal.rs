@@ -2408,7 +2408,18 @@ impl TerminalView {
 
     /// 在给定目录打开本机 shell。`cwd` 为空或目录不存在时用用户主目录。
     pub fn connect_local_shell_in(&mut self, cwd: Option<&str>) -> Result<(), String> {
-        let dir = resolve_local_cwd(cwd);
+        let requested = resolve_local_cwd(cwd);
+        // 真正会用到的目录交给 local_shell 统一判断（不存在则回退主目录）。记录的
+        // `shell_cwd` 必须和它一致：只让 spawn 内部悄悄回退、UI 仍记着那个不存在的
+        // 目录，后面新开标签/复制标签/分屏都会继续继承这个死路径。
+        let dir = crate::local_shell::resolve_spawn_dir(&requested);
+        if dir != requested {
+            log::info!(
+                "local shell: 请求的目录 {:?} 不可用，改用 {:?}",
+                requested,
+                dir
+            );
+        }
         let cwd_text = dir.display().to_string();
         let (rx, handle) =
             crate::local_shell::spawn_local_shell_in(self.cols, self.rows, &dir)?;
