@@ -112,6 +112,18 @@ pub fn tr(ctx: &egui::Context, en: &'static str, zh: &'static str) -> &'static s
     locale(ctx).tr(en, zh)
 }
 
+/// 操作审计说明：偏好设置与云同步面板共用同一句，避免同页两段话互相打脸。
+///
+/// 单独开一个辅助函数而不是各写一遍：说明本身既要讲"只记录"，又要讲
+/// "团队开启拦截后会先本地确认"，两处分别维护很容易只改一半。
+pub fn audit_summary(ctx: &egui::Context) -> &'static str {
+    tr(
+        ctx,
+        "Audit log: keeps a local record of what was run and when. Local audit only records events; after you join a team with interception turned on, Enter and command fragments go through the same local block / confirm / allow check before they are sent.",
+        "操作审计：把执行过什么、什么时候执行的记录下来，便于事后追查。本地审计只记录事件；已加入团队且团队开启拦截策略时，回车与命令片段会先做本地拦截、确认或放行再发送。",
+    )
+}
+
 pub fn credential_category(ctx: &egui::Context, c: CredentialCategory) -> &'static str {
     match c {
         CredentialCategory::Server => tr(ctx, "Server account", "服务器账号"),

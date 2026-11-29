@@ -799,8 +799,10 @@ impl Sidebar {
                             response.context_menu(|ui| {
                                 crate::ui::chrome::apply_context_menu_style(ui, theme);
                                 let ctx = ui.ctx().clone();
+                                // 这里是"新开一个标签再连一次"，不是复制当前标签；
+                                // 「复制标签」留给 workspace.rs 里标签自身的右键菜单。
                                 let open_tab_label = if sessions_with_tabs.contains(&session.id) {
-                                    crate::i18n::tr(&ctx, "Duplicate Tab", "复制标签")
+                                    crate::i18n::tr(&ctx, "Open in new tab", "在新标签打开")
                                 } else {
                                     crate::i18n::tr(&ctx, "Open tab", "打开标签")
                                 };

@@ -585,33 +585,6 @@ pub fn segmented_control_row(
         return None;
     }
     // 所有内置主题统一用胶囊分段控件(与暗夜设计稿一致)；颜色由各主题令牌决定。
-    if false {
-        let mut picked = None;
-        let chip_h = theme.size_panel_filter_chip_h();
-        let chip_gap = theme.spacing_panel_gap();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(chip_gap, 0.0);
-            let n = items.len() as f32;
-            let avail = row_width.unwrap_or(ui.available_width()).max(96.0);
-            let item_w =
-                ((avail - chip_gap * (n - 1.0)) / n).max(theme.size_panel_header_btn_min_w());
-            for (value, label) in items {
-                if filter_chip_button(
-                    ui,
-                    theme,
-                    label,
-                    active_value == *value,
-                    egui::vec2(item_w, chip_h),
-                )
-                .clicked()
-                {
-                    picked = Some((*value).to_string());
-                }
-            }
-        });
-        return picked;
-    }
-
     let track_pad = theme.spacing_segment_track_pad();
     let item_pad_x = theme.spacing_segment_item_x();
     let font = egui::FontId::proportional(theme.font_size_category_label());

@@ -383,11 +383,17 @@ impl PortForwardPanel {
         ssh_session_id: SshSessionId,
         session_profile: Option<&SessionConfig>,
     ) {
-        section_title(
-            ui,
-            theme,
-            crate::i18n::tr(ctx, "Active forwards", "运行中的转发"),
-        );
+        // 标题随内容变化：没有运行中的转发时，别再顶着「运行中的转发」让人以为还有条目。
+        let running = self.active_count_for(ssh_session_id);
+        let title = if running == 0 {
+            crate::i18n::tr(ctx, "Forwards", "转发").to_owned()
+        } else {
+            format!(
+                "{} ({running})",
+                crate::i18n::tr(ctx, "Active forwards", "运行中的转发")
+            )
+        };
+        section_title(ui, theme, &title);
         ui.add_space(4.0);
 
         let empty_hint = crate::i18n::tr(
