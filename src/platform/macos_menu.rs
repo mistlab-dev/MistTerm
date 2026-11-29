@@ -625,8 +625,8 @@ impl NativeAppMenu {
         show_fragment_panel: bool,
         show_monitor_panel: bool,
         theme_index: usize,
-        /// ⌘⌥T 是否该由菜单加速键接管（#519）。为 false 时把加速键摘掉，
-        /// 让按键回到窗口/egui，由 `global_shortcuts_blocked` 决定是否放行。
+        // ⌘⌥T 是否该由菜单加速键接管（#519）。为 false 时把加速键摘掉，
+        // 让按键回到窗口/egui，由 `global_shortcuts_blocked` 决定是否放行。
         local_shell_shortcut_armed: bool,
     ) {
         if self.last_lang != Some(lang) {
