@@ -130,6 +130,10 @@ pub struct NativeAppMenu {
     open_hang_reports: MenuItem,
     help_about: MenuItem,
     last_lang: Option<UiLanguage>,
+    /// ⌘⌥T 加速键当前是否挂在「Local Shell」菜单项上（#519）。
+    /// NSMenu 的 keyEquivalent 在窗口层就被 AppKit 匹配，按键根本到不了 egui，
+    /// 所以弹窗/输入框持有键盘时必须把加速键摘掉，否则会绕过 `global_shortcuts_blocked`。
+    local_shell_accel_armed: bool,
 }
 
 impl NativeAppMenu {
@@ -548,6 +552,7 @@ impl NativeAppMenu {
             open_hang_reports,
             help_about,
             last_lang: Some(lang),
+            local_shell_accel_armed: true,
         })
     }
 
@@ -620,6 +625,9 @@ impl NativeAppMenu {
         show_fragment_panel: bool,
         show_monitor_panel: bool,
         theme_index: usize,
+        /// ⌘⌥T 是否该由菜单加速键接管（#519）。为 false 时把加速键摘掉，
+        /// 让按键回到窗口/egui，由 `global_shortcuts_blocked` 决定是否放行。
+        local_shell_shortcut_armed: bool,
     ) {
         if self.last_lang != Some(lang) {
             self.apply_locale(lang);
@@ -659,6 +667,17 @@ impl NativeAppMenu {
             l.maximize_window
         };
         let _ = self.toggle_maximize.set_text(maximize_label);
+        // #519：只有 egui 侧本该处理 ⌘⌥T 时才把加速键挂在菜单项上。
+        // 弹窗/输入框吃键时摘掉，按键就回到窗口，被 `global_shortcuts_blocked` 挡住，
+        // 不会出现「表单里按 ⌘⌥T 又开一个本机终端」。菜单项本身保持可点。
+        if self.local_shell_accel_armed != local_shell_shortcut_armed {
+            let accel = local_shell_shortcut_armed.then(|| {
+                Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::KeyT)
+            });
+            if self.local_shell.set_accelerator(accel).is_ok() {
+                self.local_shell_accel_armed = local_shell_shortcut_armed;
+            }
+        }
     }
 
     pub fn drain_actions(&self) -> Vec<MacMenuAction> {

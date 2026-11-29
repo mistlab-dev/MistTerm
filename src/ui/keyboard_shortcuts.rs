@@ -133,6 +133,20 @@ pub fn new_tab_shortcut_pressed(i: &egui::InputState) -> bool {
     }
 }
 
+/// 本机终端快捷键这一帧归谁处理（#518 / #519）。
+///
+/// 三端共用同一条判据，避免「自绘菜单能用、macOS 原生菜单被 AppKit 抢走」这类分叉：
+/// - 有弹窗/确认框打开时整段快捷键失效（`blocked`）；
+/// - 终端持有键盘焦点时由 App 拦，按键不进 PTY；
+/// - 其它输入控件（表单、AI 草稿、搜索框）持有键盘焦点时让位，别误开新终端。
+pub fn local_shell_shortcut_armed(
+    blocked: bool,
+    terminal_has_keyboard_focus: bool,
+    egui_wants_keyboard_input: bool,
+) -> bool {
+    !blocked && (terminal_has_keyboard_focus || !egui_wants_keyboard_input)
+}
+
 /// 本机终端：macOS ⌘⌥T；Win/Linux Ctrl+Alt+T（避开新建标签的 Ctrl+Shift+T / ⌘T）。
 pub fn consume_local_shell_shortcut(i: &mut egui::InputState) -> bool {
     let mods = egui::Modifiers {
@@ -421,5 +435,20 @@ mod tests {
             .expect("consume_preferences_shortcut deadlocked the UI thread (nested egui ctx lock)");
         assert!(!hit, "must not steal ⌘/Ctrl+, from a focused text input");
         assert!(comma_left, "the ',' text event must stay for the text input");
+    }
+
+    // #519：⌘⌥T / Ctrl+Alt+T 这一帧的归属，三端共用一条判据（含 macOS 原生菜单加速键）。
+    #[test]
+    fn local_shell_shortcut_armed_matrix() {
+        // 有弹窗/确认框：无论焦点在哪都不接管，按键归弹窗。
+        assert!(!local_shell_shortcut_armed(true, true, true));
+        assert!(!local_shell_shortcut_armed(true, false, false));
+        assert!(!local_shell_shortcut_armed(true, true, false));
+        // 终端持有键盘焦点：接管（egui focus 在终端 IME 上，wants 为 true 也照样管）。
+        assert!(local_shell_shortcut_armed(false, true, true));
+        // 谁都没吃键：接管。
+        assert!(local_shell_shortcut_armed(false, false, false));
+        // 输入框吃键、终端没焦点：让位，不能误开新本机终端。
+        assert!(!local_shell_shortcut_armed(false, false, true));
     }
 }

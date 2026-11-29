@@ -9606,6 +9606,15 @@ impl MistTermApp {
             )
             .ok();
         }
+        // #519：NSMenu 的 keyEquivalent 在窗口层就被 AppKit 匹配，⌘⌥T 到不了 egui，
+        // 所以「这一帧 egui 会不会自己处理它」必须同步给原生菜单，否则弹窗里按 ⌘⌥T
+        // 仍会开出一个本机终端。判据与自绘菜单分支共用同一个函数，避免三端分叉。
+        let local_shell_shortcut_armed =
+            crate::ui::keyboard_shortcuts::local_shell_shortcut_armed(
+                self.global_shortcuts_blocked(),
+                self.active_terminal_has_keyboard_focus(),
+                ctx.egui_wants_keyboard_input(),
+            );
         if let Some(menu) = &mut self.native_menu {
             menu.sync(
                 ctx,
@@ -9620,6 +9629,7 @@ impl MistTermApp {
                 self.fragment_state.show_fragment_panel,
                 self.show_monitor_panel,
                 self.theme_manager.current,
+                local_shell_shortcut_armed,
             );
             let actions = menu.drain_actions();
             for action in actions {
@@ -10588,8 +10598,12 @@ impl eframe::App for MistTermApp {
             // 否则只在没有 egui 输入框吃键时才拦（弹窗由 global_shortcuts_blocked 挡）。
             // 不能改成「!egui_wants_keyboard_input」单判：终端聚焦时 egui focus 落在终端的
             // IME 控件上，这个值是 true，快捷键会整组失效（实测过）。
-            let take_local_shell_shortcut = self.active_terminal_has_keyboard_focus()
-                || !ctx.egui_wants_keyboard_input();
+            let take_local_shell_shortcut =
+                crate::ui::keyboard_shortcuts::local_shell_shortcut_armed(
+                    self.global_shortcuts_blocked(),
+                    self.active_terminal_has_keyboard_focus(),
+                    ctx.egui_wants_keyboard_input(),
+                );
             if ctx.input_mut(|i| {
                 take_local_shell_shortcut
                     && crate::ui::keyboard_shortcuts::consume_local_shell_shortcut(i)
