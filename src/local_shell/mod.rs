@@ -89,6 +89,16 @@ fn default_cwd() -> PathBuf {
 
 fn build_command(program: &str, cwd: &Path) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(program);
+    // `CommandBuilder::new` 只带一个空环境：不继承父进程环境的话，Windows 上
+    // portable-pty 的 `search_path` 读不到 PATH，解析不出 `pwsh.exe` 的绝对路径，
+    // 于是把 "pwsh.exe" 当模块名交给 CreateProcessW —— 传了模块名时系统不再搜
+    // PATH，直接 "系统找不到指定的文件 (os error 2)"，本机终端必挂。即便起得来，
+    // 子 shell 也会缺 PATH / SystemRoot / HOME 这类变量。所以先把环境整份带过去。
+    for (k, v) in std::env::vars_os() {
+        if !k.is_empty() {
+            cmd.env(k, v);
+        }
+    }
     #[cfg(windows)]
     {
         let lower = program.to_ascii_lowercase();
@@ -166,6 +176,19 @@ pub fn spawn_local_shell(
     spawn_local_shell_in(cols, rows, &default_cwd())
 }
 
+/// 本机 shell 真正可用的起始目录：请求目录存在就用它，否则退回主目录。
+///
+/// 供 spawn 侧与 UI 侧（记录 tab 的 cwd）共用同一份判断 —— 只在 spawn 里悄悄回退、
+/// UI 仍然把不存在的目录记成 `shell_cwd`，会让后来新开标签/复制标签继续继承这个
+/// 死路径，一错一路错下去。
+pub fn resolve_spawn_dir(cwd: &Path) -> PathBuf {
+    if cwd.is_dir() {
+        cwd.to_path_buf()
+    } else {
+        default_cwd()
+    }
+}
+
 /// 在指定目录启动本机 shell。目录不存在时退回用户主目录。
 pub fn spawn_local_shell_in(
     cols: u32,
@@ -173,11 +196,7 @@ pub fn spawn_local_shell_in(
     cwd: &Path,
 ) -> Result<(Receiver<SshMessage>, LocalShellHandle), String> {
     let program = default_shell_program();
-    let cwd = if cwd.is_dir() {
-        cwd.to_path_buf()
-    } else {
-        default_cwd()
-    };
+    let cwd = resolve_spawn_dir(cwd);
     let session_id = NEXT_LOCAL_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (msg_tx, msg_rx) = mpsc::channel::<SshMessage>();
     let (input_tx, input_rx) = sync_channel::<Vec<u8>>(256);
@@ -358,6 +377,22 @@ mod tests {
     fn default_shell_program_non_empty() {
         let p = default_shell_program();
         assert!(!p.trim().is_empty(), "default shell must be non-empty");
+    }
+
+    #[test]
+    fn resolve_spawn_dir_keeps_existing_dir() {
+        let tmp = std::env::temp_dir();
+        assert!(tmp.is_dir(), "temp dir should exist");
+        assert_eq!(resolve_spawn_dir(&tmp), tmp);
+    }
+
+    #[test]
+    fn resolve_spawn_dir_falls_back_to_home_for_missing_dir() {
+        let missing = default_cwd().join("__mistterm_missing_cwd_probe__");
+        assert!(!missing.exists(), "probe path must not exist");
+        let resolved = resolve_spawn_dir(&missing);
+        assert_eq!(resolved, default_cwd());
+        assert!(resolved.is_dir(), "fallback dir must exist");
     }
 
     #[test]
