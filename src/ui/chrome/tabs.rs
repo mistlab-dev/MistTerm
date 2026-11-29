@@ -136,17 +136,31 @@ pub struct SessionTabChipResult {
     pub close_clicked: bool,
 }
 
-/// 标签右侧关闭槽位(与 [`session_tab_chip`] 内关闭按钮对齐)。
-pub(crate) fn pointer_hovers_tab_close_slot(ctx: &egui::Context, inner: egui::Rect, close_slot: f32) -> bool {
-    let close_rect = egui::Rect::from_min_size(
+/// 标签内 × 槽位的唯一矩形来源：绘制和悬停判定都调它，不再各自推算。
+///
+/// 旧实装有两套算法：悬停用 `inner.max.x - close_slot` 从右边缘反推，绘制用
+/// 「标题右沿 + gap」算。只有标签宽度恰好等于内容宽时两者才重合；标签被
+/// [`SESSION_TAB_CHIP_MIN_WIDTH`] 撑宽后，× 画在标题右侧，热区却落在右边空白里，
+/// 于是「看着在 × 上点，实际点不到」。统一成一个 rect 后任何宽度都不会再偏。
+pub(crate) fn tab_close_slot_rect(
+    label_x: f32,
+    label_w: f32,
+    gap_close: f32,
+    close_slot: f32,
+    center_y: f32,
+) -> egui::Rect {
+    egui::Rect::from_min_size(
         egui::pos2(
-            inner.max.x - close_slot,
-            inner.center().y - close_slot * 0.5,
+            label_x + label_w + gap_close,
+            center_y - close_slot * 0.5,
         ),
         egui::vec2(close_slot, close_slot),
-    );
-    ctx.pointer_hover_pos()
-        .is_some_and(|p| close_rect.contains(p))
+    )
+}
+
+/// 指针是否落在给定矩形内（调用方传的应是绘制用的那个 rect）。
+pub(crate) fn pointer_hovers_rect(ctx: &egui::Context, rect: egui::Rect) -> bool {
+    ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p))
 }
 
 
@@ -242,7 +256,16 @@ pub fn session_tab_chip(
     let size = egui::vec2(tab_w, theme.size_tab_min_h());
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let inner = rect.shrink2(egui::vec2(pad_x, pad_y));
-    let close_slot_hot = pointer_hovers_tab_close_slot(ui.ctx(), inner, close_slot);
+    // × 位置只算一次，悬停判定与后面绘制共用同一个 rect（#统一命中计算）。
+    let label_x = inner.min.x + slot_w + gap_dot;
+    let close_rect = tab_close_slot_rect(
+        label_x,
+        label_layout.size.x,
+        gap_close,
+        close_slot,
+        rect.center().y,
+    );
+    let close_slot_hot = pointer_hovers_rect(ui.ctx(), close_rect);
     // 子控件(×)会抢走外层 hover；用关闭槽位命中避免 × 显隐来回切换。
     let tab_hot = response.hovered() || close_slot_hot;
     let modern = theme.uses_modern_palette();
@@ -371,7 +394,6 @@ pub fn session_tab_chip(
             }
         }
     }
-    let label_x = inner.min.x + slot_w + gap_dot;
     let label_w = label_layout.size.x;
     super::paint_readable_host(
         ui.painter(),
@@ -385,10 +407,7 @@ pub fn session_tab_chip(
         crate::i18n::tr(ui.ctx(), "Close tab", "关闭标签"),
         crate::platform::accel("W")
     );
-    let close_rect = egui::Rect::from_center_size(
-        egui::pos2(label_x + label_w + gap_close + close_slot * 0.5, cy),
-        egui::vec2(close_slot, close_slot),
-    );
+    // 复用上面算好的 close_rect：绘制与命中同源。
     let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close_rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let close_resp = theme_icon_hit_revealed(
         &mut close_ui,
@@ -1020,3 +1039,38 @@ pub fn status_icon_chip(ui: &mut Ui, theme: &Theme, id: IconId, text: &str) {
     });
 }
 
+
+/// 关闭槽位的几何回归：矩形只能由「标题右沿 + gap」决定，不能从标签右边缘反推。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_slot_follows_label_instead_of_tab_right_edge() {
+        // 一条被 SESSION_TAB_CHIP_MIN_WIDTH 撑宽的标签：标题右侧还有大片空白。
+        let inner = egui::Rect::from_min_size(egui::pos2(100.0, 40.0), egui::vec2(72.0, 28.0));
+        let slot_w = 5.0;
+        let gap_dot = 4.0;
+        let label_w = 20.0;
+        let gap_close = 6.0;
+        let close_slot = 18.0;
+        let label_x = inner.min.x + slot_w + gap_dot;
+        let rect = tab_close_slot_rect(label_x, label_w, gap_close, close_slot, inner.center().y);
+
+        assert!(
+            (rect.left() - (label_x + label_w + gap_close)).abs() < 0.01,
+            "× 左沿必须紧跟标题右沿 + gap"
+        );
+        assert!(
+            rect.right() < inner.max.x - 1.0,
+            "× 不该贴到标签右边缘（旧算法左沿 {:.1}，现在 {:.1}）",
+            inner.max.x - close_slot,
+            rect.left()
+        );
+        // 新旧位置必须明显不同，否则这条测试没有区分力。
+        assert!(
+            ((inner.max.x - close_slot) - rect.left()).abs() > 10.0,
+            "新旧位置差太小，测试失去意义"
+        );
+    }
+}
