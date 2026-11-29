@@ -1456,7 +1456,7 @@ impl MistTermApp {
                     RichText::new(crate::i18n::tr(
                         ctx,
                         "When team audit is on, Enter uses the same local block/confirm/allow check as snippets and records one local audit entry. Off: Enter is sent immediately. Without a team login, typing is unchanged.",
-                        "团队审计开启时，回车与片段一样先做本地确认再发送，并记一条本地审计；关闭后回车立即发出。未登录团队时，打字行为不变。",
+                        "团队审计开启时，回车与命令片段会先做本地拦截、确认或放行再发送，并记一条本地审计；关闭后回车立即发出。未登录团队时，打字行为不变。",
                     ))
                     .size(theme.font_size_small())
                     .color(text_low),
