@@ -21,6 +21,7 @@ pub mod action;
 pub mod layout_util;
 pub mod icons;
 pub mod chrome;
+pub mod debug_widget_hover;
 pub mod app;
 pub mod terminal;
 pub mod tab_pane;

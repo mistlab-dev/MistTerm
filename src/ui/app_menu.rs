@@ -1,5 +1,25 @@
 use super::*;
 
+/// Top-level in-window menu button. Layout is identical to `ui.menu_button`;
+/// when the #511 measurement switch is on, the hit rect and text bounds are
+/// stroked. Nested / popup `menu_button`s are left unchanged.
+fn overlay_top_menu_button<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    label: egui::RichText,
+    font_size: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let inner = ui.menu_button(label, add_contents);
+    crate::ui::debug_widget_hover::stroke_top_level_menu_button(
+        ui,
+        &inner.response,
+        title,
+        font_size,
+    );
+    inner
+}
+
 impl MistTermApp {
     pub(crate) fn show_application_menu_bar(
         &mut self,
@@ -19,7 +39,7 @@ impl MistTermApp {
         let ssh_import_enabled = self.ssh_config_path.exists();
         let l = crate::i18n::menu::labels(crate::i18n::language(ctx));
 
-        ui.menu_button(label(l.terminal_menu), |ui| {
+        overlay_top_menu_button(ui, l.terminal_menu, label(l.terminal_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button_accel(ui, theme, l.new_session, "n").clicked() {
                 self.dialog_flags.new_session = true;
@@ -135,7 +155,7 @@ impl MistTermApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
-        ui.menu_button(label(l.edit_menu), |ui| {
+        overlay_top_menu_button(ui, l.edit_menu, label(l.edit_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             let copy_accel = crate::platform::terminal_copy_accel();
             if crate::ui::chrome::popup_menu_button_shortcut(ui, theme, l.copy, Some(&copy_accel))
@@ -175,7 +195,7 @@ impl MistTermApp {
                 self.dialog_flags.ai_settings = true;
             }
         });
-        ui.menu_button(label(l.view_menu), |ui| {
+        overlay_top_menu_button(ui, l.view_menu, label(l.view_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(
                 ui,
@@ -275,7 +295,7 @@ impl MistTermApp {
             });
         });
         // 工具四段（#198）：片段与发送 / 历史 / 规则 / 账号与数据；偏好不进工具。
-        ui.menu_button(label(l.tools_menu), |ui| {
+        overlay_top_menu_button(ui, l.tools_menu, label(l.tools_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             // 1. 片段与发送
             if crate::ui::chrome::popup_menu_button(ui, theme, l.fragment_library).clicked() {
@@ -324,7 +344,7 @@ impl MistTermApp {
                 self.menu_open_session_log_browser(ctx);
             }
         });
-        ui.menu_button(label(l.team_menu), |ui| {
+        overlay_top_menu_button(ui, l.team_menu, label(l.team_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(ui, theme, l.team_sign_in).clicked() {
                 self.open_preferences_team_sync(ctx);
@@ -340,7 +360,7 @@ impl MistTermApp {
                 ui.close();
             }
         });
-        ui.menu_button(label(l.help_menu), |ui| {
+        overlay_top_menu_button(ui, l.help_menu, label(l.help_menu), theme.font_size_menu_item(), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(
                 ui,

@@ -9882,14 +9882,11 @@ impl eframe::App for MistTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
-        // #511：`MISTTERM_DEBUG_WIDGET_HOVER=1` 打开 egui 自带的控件高亮 —— 鼠标悬停时
-        // 用高亮框画出每个控件**实际可点的矩形**，用来量「顶栏菜单文字位置 vs 可点位置」
-        // 的偏差。默认不开启，正常使用无影响；只在首帧设一次。
+        // #511 measurement aid only: default-off, release-safe hit/text overlay.
+        // Not a hit-area layout fix. See `debug_widget_hover`.
         static DEBUG_WIDGET_HOVER_INIT: std::sync::Once = std::sync::Once::new();
         DEBUG_WIDGET_HOVER_INIT.call_once(|| {
-            if std::env::var_os("MISTTERM_DEBUG_WIDGET_HOVER").is_some() {
-                ctx.set_debug_on_hover(true);
-            }
+            crate::ui::debug_widget_hover::init_and_log(ctx);
         });
         // macOS Option-as-Alt（#207）：首帧拿到 winit 窗口后补设一次（once 标记防重复）。
         #[cfg(target_os = "macos")]
@@ -10851,6 +10848,10 @@ impl eframe::App for MistTermApp {
         // 事件优先：获焦 / 解除遮挡立刻重绘；平台不报这些事件时才靠长间隔兜底。
         self.poll_viewport_visibility_repaint(ctx);
         ctx.request_repaint_after(IDLE_SELF_HEAL_REPAINT);
+
+        // After widgets for this frame have been shown. Overlay is a no-op when
+        // MISTTERM_DEBUG_WIDGET_HOVER is unset / not a clear on-value.
+        crate::ui::debug_widget_hover::paint_hover_and_hud(ctx);
     }
 }
 
