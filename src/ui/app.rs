@@ -9882,6 +9882,15 @@ impl eframe::App for MistTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        // #511：`MISTTERM_DEBUG_WIDGET_HOVER=1` 打开 egui 自带的控件高亮 —— 鼠标悬停时
+        // 用高亮框画出每个控件**实际可点的矩形**，用来量「顶栏菜单文字位置 vs 可点位置」
+        // 的偏差。默认不开启，正常使用无影响；只在首帧设一次。
+        static DEBUG_WIDGET_HOVER_INIT: std::sync::Once = std::sync::Once::new();
+        DEBUG_WIDGET_HOVER_INIT.call_once(|| {
+            if std::env::var_os("MISTTERM_DEBUG_WIDGET_HOVER").is_some() {
+                ctx.set_debug_on_hover(true);
+            }
+        });
         // macOS Option-as-Alt（#207）：首帧拿到 winit 窗口后补设一次（once 标记防重复）。
         #[cfg(target_os = "macos")]
         self.apply_macos_option_as_alt_once(frame);
