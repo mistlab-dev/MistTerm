@@ -494,6 +494,11 @@ pub struct TerminalView {
 
     font_size: f32,
     connected_at: Option<Instant>,
+    /// #516：本机 shell 刚起来时，conhost 会经 ConPTY 报默认窗口标题
+    /// （先是程序完整路径，接着是 `<用户名>: <程序完整路径>`），它合法但没信息量，
+    /// 会把我们自己起的标签名顶掉。这里记一个短窗口的截止时刻，窗口内收到的 title
+    /// 全部丢掉。只在 Windows 的本机 shell 上设置；SSH 的 title 一个都不动。
+    title_grace_deadline: Option<Instant>,
     connection_target: Option<(String, String)>,
     auto_follow_output: bool,
     /// 用户点击终端后保持键盘输入，直到点击终端外区域(IME 框按 Enter 会 surrender_focus，不能只看 has_focus)
@@ -1199,6 +1204,7 @@ impl TerminalView {
             pending_focus_terminal: false,
             font_size: crate::platform::DEFAULT_TERMINAL_FONT_SIZE,
             connected_at: None,
+            title_grace_deadline: None,
             connection_target: None,
             auto_follow_output: true,
             terminal_wants_keyboard: false,
@@ -2425,6 +2431,14 @@ impl TerminalView {
             crate::local_shell::spawn_local_shell_in(self.cols, self.rows, &dir)?;
         self.shell_cwd = Some(cwd_text);
         self.pending_startup_cd = None;
+        // #516：Windows 的 ConPTY 会用 conhost 默认标题（先裸路径、再 `用户名: 路径`）
+        // 报 OSC 0，把「本机终端」这个标签名顶掉。开一个短窗口，窗口内的 title 全吃掉。
+        // 只在本机 shell 上开；mac / Linux 的 pty 不会自发发这条序列，不设窗口。
+        #[cfg(windows)]
+        {
+            self.title_grace_deadline =
+                Some(Instant::now() + std::time::Duration::from_millis(2500));
+        }
         // #401：本机 shell 不走注入（PowerShell/ConPTY 的 prompt 由本进程控制）。
         self.shell_probe_sent = false;
         self.shell_probe_rx = None;
@@ -6290,8 +6304,28 @@ impl TerminalView {
 
     /// #392：取走并校验最近一次 OSC 0/2 标题。
     pub fn take_title(&mut self) -> Option<String> {
-        let payload = self.terminal.take_title_payload()?;
-        crate::terminal::sem_osc::parse_title(&payload)
+        let parsed =
+            crate::terminal::sem_osc::parse_title(&self.terminal.take_title_payload()?)?;
+        // #516：本机 shell 启动时 conhost 会报「程序完整路径」「用户名: 程序完整路径」
+        // 这类没信息量的默认标题（实测两条连着到），放过去就把我们自己起的标签名顶掉了。
+        if self.title_in_grace(Instant::now()) {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    /// #516：启动窗口内收到的 title 全部吃掉（实测 conhost 会连发两条：先是裸路径，
+    /// 接着是 `用户名: 路径`，只吃第一条不够）。窗口过期即失效，之后用户 `vim`、
+    /// shell 集成改的标题照常生效。
+    fn title_in_grace(&mut self, now: Instant) -> bool {
+        match self.title_grace_deadline {
+            Some(deadline) if now < deadline => true,
+            Some(_) => {
+                self.title_grace_deadline = None;
+                false
+            }
+            None => false,
+        }
     }
 
     /// 取走待上报的连接结果(`success`, `host`)。
