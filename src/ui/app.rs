@@ -90,6 +90,74 @@ pub(crate) enum FragmentListScope {
     Market,
 }
 
+/// 侧栏片段列表整行点击后的动作。
+///
+/// `fragment_list_row` 已改为整行 `Sense::click()`，子 Label 不抢事件，
+/// 因此插入/选中必须以 `row.clicked()` 为准，而不是标题 Label。
+/// 个人库与市场是点击即插入；团队范围点行只选中，编辑/删除走工具栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FragmentListRowClickAction {
+    Insert,
+    SelectTeam,
+}
+
+pub(crate) fn fragment_list_row_click_action(
+    scope: FragmentListScope,
+    row_clicked: bool,
+) -> Option<FragmentListRowClickAction> {
+    if !row_clicked {
+        return None;
+    }
+    match scope {
+        FragmentListScope::Team => Some(FragmentListRowClickAction::SelectTeam),
+        FragmentListScope::Personal | FragmentListScope::Market => {
+            Some(FragmentListRowClickAction::Insert)
+        }
+    }
+}
+
+#[cfg(test)]
+mod fragment_list_row_click_tests {
+    use super::{
+        fragment_list_row_click_action, FragmentListRowClickAction, FragmentListScope,
+    };
+
+    #[test]
+    fn personal_row_click_inserts() {
+        assert_eq!(
+            fragment_list_row_click_action(FragmentListScope::Personal, true),
+            Some(FragmentListRowClickAction::Insert)
+        );
+    }
+
+    #[test]
+    fn market_row_click_inserts() {
+        assert_eq!(
+            fragment_list_row_click_action(FragmentListScope::Market, true),
+            Some(FragmentListRowClickAction::Insert)
+        );
+    }
+
+    #[test]
+    fn team_row_click_selects_only() {
+        assert_eq!(
+            fragment_list_row_click_action(FragmentListScope::Team, true),
+            Some(FragmentListRowClickAction::SelectTeam)
+        );
+    }
+
+    #[test]
+    fn no_click_is_a_no_op_in_every_scope() {
+        for scope in [
+            FragmentListScope::Personal,
+            FragmentListScope::Team,
+            FragmentListScope::Market,
+        ] {
+            assert_eq!(fragment_list_row_click_action(scope, false), None);
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct MistTermUiPersist {
     sidebar_width: f32,
@@ -9037,10 +9105,17 @@ impl MistTermApp {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if row_resp.title.clicked() {
-                        self.begin_fragment_insert(ui.ctx(), frag, false);
-                    } else if is_team_scope && row_resp.row.clicked() {
-                        self.fragment_state.team_fragment_selected_id = Some(frag.id.clone());
+                    match fragment_list_row_click_action(
+                        self.fragment_state.fragment_list_scope,
+                        row_resp.row.clicked(),
+                    ) {
+                        Some(FragmentListRowClickAction::Insert) => {
+                            self.begin_fragment_insert(ui.ctx(), frag, false);
+                        }
+                        Some(FragmentListRowClickAction::SelectTeam) => {
+                            self.fragment_state.team_fragment_selected_id = Some(frag.id.clone());
+                        }
+                        None => {}
                     }
                     if is_market_scope {
                         let frag_clone = frag.clone();
