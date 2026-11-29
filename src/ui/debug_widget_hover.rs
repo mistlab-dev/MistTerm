@@ -54,6 +54,8 @@ pub fn init_and_log(ctx: &egui::Context) {
     if !is_enabled() {
         return;
     }
+    // New pass: drop last frame's menu items before this frame's buttons push.
+    clear_menu_overlay_items();
     #[cfg(debug_assertions)]
     ctx.set_debug_on_hover(true);
 
@@ -206,6 +208,64 @@ fn menu_text_overlay_label_anchor(hit: Rect) -> (Pos2, Align2) {
     (Pos2::new(hit.min.x, y), Align2::LEFT_TOP)
 }
 
+/// One top-level menu button's measurement for this pass.
+/// Magenta/cyan boxes are always painted; the long label is chosen later.
+struct MenuOverlayItem {
+    hit: Rect,
+    text: Option<Rect>,
+    label: String,
+}
+
+thread_local! {
+    static MENU_OVERLAY_ITEMS: std::cell::RefCell<Vec<MenuOverlayItem>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+fn clear_menu_overlay_items() {
+    MENU_OVERLAY_ITEMS.with(|c| c.borrow_mut().clear());
+}
+
+fn push_menu_overlay_item(item: MenuOverlayItem) {
+    MENU_OVERLAY_ITEMS.with(|c| c.borrow_mut().push(item));
+}
+
+fn take_menu_overlay_items() -> Vec<MenuOverlayItem> {
+    MENU_OVERLAY_ITEMS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+}
+
+/// At most one item. Prefer the galley under the pointer (the visible title
+/// being hovered) so a shifted hit box from another item does not steal the
+/// label; otherwise the hit box under the pointer. `None` when the pointer is
+/// absent or not over any menu item — six long labels must not share one band.
+fn pick_hovered_menu_overlay_item(
+    items: &[MenuOverlayItem],
+    pointer: Option<Pos2>,
+) -> Option<usize> {
+    let p = pointer?;
+    if let Some(i) = items
+        .iter()
+        .position(|item| item.text.is_some_and(|text| text.contains(p)))
+    {
+        return Some(i);
+    }
+    items.iter().position(|item| item.hit.contains(p))
+}
+
+fn format_hud(ppp: f32, native_s: &str, max_s: &str, hovered_menu_label: Option<&str>) -> String {
+    let mut s = format!(
+        "{ENV_VAR}\n\
+         ppp={ppp:.4}  native={native_s}  {max_s}\n\
+         magenta=menu hit   cyan=painted menu galley   gold=hovered interact\n\
+         values are logical points; cyan/hit-text unavailable if no galley\n\
+         hover a top-level menu to print hit-text (also below that button)"
+    );
+    if let Some(label) = hovered_menu_label {
+        s.push('\n');
+        s.push_str(label);
+    }
+    s
+}
+
 /// Stroke each top-level in-window menu button's hit rect and the galley that
 /// `menu_button` already painted. Does not allocate or change the button's
 /// layout or hit area. `font_size` is unused; kept so call sites stay stable.
@@ -242,13 +302,12 @@ pub fn stroke_top_level_menu_button(
             StrokeKind::Outside,
         );
     }
-    let (label_pos, label_align) = menu_text_overlay_label_anchor(hit);
-    painter.debug_text(
-        label_pos,
-        label_align,
-        COLOR_MENU_HIT,
-        menu_text_overlay_label(text, hit, text_rect),
-    );
+    // Record the label; paint_hover_and_hud prints at most one (hovered).
+    push_menu_overlay_item(MenuOverlayItem {
+        hit,
+        text: text_rect,
+        label: menu_text_overlay_label(text, hit, text_rect),
+    });
 }
 
 /// Stroke hovered interactive rects from the last pass (sidebar, + New, etc.)
@@ -271,18 +330,27 @@ pub fn paint_hover_and_hud(ctx: &egui::Context) {
         .map(|v| if v { "maximized" } else { "restored" })
         .unwrap_or("unknown");
 
+    let items = take_menu_overlay_items();
+    let picked = pick_hovered_menu_overlay_item(&items, pointer);
+    let hovered_menu_label = picked.map(|i| items[i].label.as_str());
+
     let screen = ctx.viewport_rect();
     if screen.is_positive() {
         painter.debug_text(
             Pos2::new(screen.max.x - 8.0, screen.min.y + 4.0),
             Align2::RIGHT_TOP,
             COLOR_HOVER_HIT,
-            format!(
-                "{ENV_VAR}\n\
-                 ppp={ppp:.4}  native={native_s}  {max_s}\n\
-                 magenta=menu hit   cyan=painted menu galley   gold=hovered interact\n\
-                 values are logical points; cyan/hit-text unavailable if no galley"
-            ),
+            format_hud(ppp, &native_s, max_s, hovered_menu_label),
+        );
+    }
+
+    if let Some(i) = picked {
+        let (label_pos, label_align) = menu_text_overlay_label_anchor(items[i].hit);
+        painter.debug_text(
+            label_pos,
+            label_align,
+            COLOR_MENU_HIT,
+            items[i].label.clone(),
         );
     }
 
@@ -327,8 +395,10 @@ pub fn paint_hover_and_hud(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_painted_menu_text_rect, find_painted_menu_text_rect_in_ui, hit_minus_text_left,
-        is_enabled_value, menu_text_overlay_label, menu_text_overlay_label_anchor, PaintedText,
+        find_painted_menu_text_rect, find_painted_menu_text_rect_in_ui, format_hud,
+        hit_minus_text_left, is_enabled_value, menu_text_overlay_label,
+        menu_text_overlay_label_anchor, pick_hovered_menu_overlay_item, MenuOverlayItem,
+        PaintedText,
     };
     use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect};
 
@@ -484,5 +554,106 @@ mod tests {
             );
         });
         output.drop_without_applying_deltas();
+    }
+
+    fn six_menu_items() -> Vec<MenuOverlayItem> {
+        // Same horizontal menu band, Linux-like tight hit/text packing.
+        ["Terminal", "Edit", "View", "Tools", "Team", "Help"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let x = 10.0 + i as f32 * 50.0;
+                let hit = rect_xywh(x, 0.0, 48.0, 32.0);
+                let text = rect_xywh(x + 2.0, 8.0, 28.0, 16.0);
+                MenuOverlayItem {
+                    hit,
+                    text: Some(text),
+                    label: menu_text_overlay_label(title, hit, Some(text)),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_hovered_menu_item_gets_a_long_label() {
+        let items = six_menu_items();
+        assert_eq!(items.len(), 6);
+        assert!(
+            pick_hovered_menu_overlay_item(&items, None).is_none(),
+            "no pointer: do not print six labels on one band"
+        );
+        assert!(
+            pick_hovered_menu_overlay_item(&items, Some(Pos2::new(400.0, 400.0))).is_none(),
+            "pointer away from the menu bar: print no long labels"
+        );
+
+        let help_ptr = items[5].text.expect("help galley").center();
+        let idx = pick_hovered_menu_overlay_item(&items, Some(help_ptr))
+            .expect("Help under the pointer");
+        assert_eq!(idx, 5, "only the hovered Help item");
+        assert!(items[idx].label.contains("Help"), "{}", items[idx].label);
+        assert!(items[idx].label.contains("hit-text"), "{}", items[idx].label);
+        for (i, item) in items.iter().enumerate() {
+            if i != idx {
+                assert!(
+                    !item.label.starts_with("Help"),
+                    "other items must not be the Help label: {}",
+                    item.label
+                );
+            }
+        }
+        let (pos, align) = menu_text_overlay_label_anchor(items[idx].hit);
+        assert_eq!(align, Align2::LEFT_TOP);
+        assert!((pos.x - items[idx].hit.min.x).abs() < f32::EPSILON);
+        assert!((pos.y - items[idx].hit.max.y).abs() < f32::EPSILON);
+        assert!(pos.y >= 0.0);
+        assert!(
+            !(align == Align2::LEFT_BOTTOM && pos == items[idx].hit.min),
+            "must not place the label LEFT_BOTTOM at hit.min"
+        );
+    }
+
+    #[test]
+    fn hovered_label_prefers_visible_galley_over_another_items_hit() {
+        // Windows #511-style: later item's hit can cover the earlier title.
+        let a_hit = rect_xywh(10.0, 0.0, 40.0, 32.0);
+        let a_text = rect_xywh(80.0, 8.0, 28.0, 16.0);
+        let b_hit = rect_xywh(80.0, 0.0, 40.0, 32.0);
+        let b_text = rect_xywh(150.0, 8.0, 28.0, 16.0);
+        let items = vec![
+            MenuOverlayItem {
+                hit: a_hit,
+                text: Some(a_text),
+                label: menu_text_overlay_label("Terminal", a_hit, Some(a_text)),
+            },
+            MenuOverlayItem {
+                hit: b_hit,
+                text: Some(b_text),
+                label: menu_text_overlay_label("Edit", b_hit, Some(b_text)),
+            },
+        ];
+        let idx = pick_hovered_menu_overlay_item(&items, Some(a_text.center()))
+            .expect("pointer on Terminal glyphs");
+        assert_eq!(idx, 0);
+        assert!(items[idx].label.contains("Terminal"), "{}", items[idx].label);
+        assert!(!items[idx].label.contains("Edit"), "{}", items[idx].label);
+    }
+
+    #[test]
+    fn hud_repeats_only_the_hovered_menu_label() {
+        let help = "Help  hit_left=262.7  text_left=264.7  hit-text=-2.0";
+        let hud = format_hud(1.0, "1.0000", "restored", Some(help));
+        assert!(hud.contains("ppp=1.0000"), "{hud}");
+        assert!(hud.contains(help), "{hud}");
+        assert_eq!(
+            hud.matches("hit-text=").count(),
+            1,
+            "HUD must repeat only the hovered item: {hud}"
+        );
+        let idle = format_hud(1.0, "1.0000", "restored", None);
+        assert!(!idle.contains("hit-text="), "{idle}");
+        assert!(!idle.contains("hit_left="), "{idle}");
+        assert!(!idle.contains("Terminal"), "{idle}");
+        assert!(!idle.contains("Help  "), "{idle}");
     }
 }
