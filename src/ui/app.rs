@@ -10582,8 +10582,16 @@ impl eframe::App for MistTermApp {
             }) {
                 self.open_new_tab_from_selection(ctx);
             }
+            // Ctrl+Alt+T / ⌘⌥T：终端聚焦时也要拦。原来走 app_shortcut_overrides_terminal()，
+            // 它在终端聚焦时恒为 false，于是这组键落进 PTY 变成 `^T` 加一串字符——而侧栏和
+            // 发版说明都写着这组键能开本机终端。判据与 Ctrl+N 同口径：终端有焦点就归 App，
+            // 否则只在没有 egui 输入框吃键时才拦（弹窗由 global_shortcuts_blocked 挡）。
+            // 不能改成「!egui_wants_keyboard_input」单判：终端聚焦时 egui focus 落在终端的
+            // IME 控件上，这个值是 true，快捷键会整组失效（实测过）。
+            let take_local_shell_shortcut = self.active_terminal_has_keyboard_focus()
+                || !ctx.egui_wants_keyboard_input();
             if ctx.input_mut(|i| {
-                self.app_shortcut_overrides_terminal(i)
+                take_local_shell_shortcut
                     && crate::ui::keyboard_shortcuts::consume_local_shell_shortcut(i)
             }) {
                 self.open_local_shell_tab(ctx);
