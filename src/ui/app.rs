@@ -158,6 +158,36 @@ mod fragment_list_row_click_tests {
     }
 }
 
+#[cfg(test)]
+mod fragment_placeholder_tests {
+    use super::placeholders_needing_user;
+
+    #[test]
+    fn name_placeholder_needs_the_fill_variables_dialog() {
+        // #510 验收：`echo hello-<name>` 必须弹出填写窗，不得把 name 当成会话名自动替换。
+        let keys = placeholders_needing_user("echo hello-<name>");
+        assert_eq!(keys, vec!["name".to_string()]);
+    }
+
+    #[test]
+    fn session_and_session_name_still_auto_fill() {
+        assert!(placeholders_needing_user("echo <session>").is_empty());
+        assert!(placeholders_needing_user("echo <session_name>").is_empty());
+    }
+
+    #[test]
+    fn real_session_fields_still_auto_fill() {
+        assert!(placeholders_needing_user("ssh <user>@<host> -p <port>").is_empty());
+        assert!(placeholders_needing_user("ssh <username>@<hostname>").is_empty());
+    }
+
+    #[test]
+    fn custom_placeholders_still_need_user() {
+        let keys = placeholders_needing_user("ping <svc> as <name>");
+        assert_eq!(keys, vec!["svc".to_string(), "name".to_string()]);
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct MistTermUiPersist {
     sidebar_width: f32,
@@ -282,7 +312,6 @@ const SESSION_PLACEHOLDER_KEYS: &[&str] = &[
     "port",
     "session",
     "session_name",
-    "name",
 ];
 
 pub(crate) fn placeholders_needing_user(template: &str) -> Vec<String> {
@@ -9881,6 +9910,21 @@ impl eframe::App for MistTermApp {
     // 「绘制 + 输入驱动的 UI 动作 + 面板/弹窗」留在 ui，轮询调用点同步採到 logic，
     // 防一帧两跑。
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
+        crate::ssh::set_repaint_context(ctx);
+        let now = std::time::Instant::now();
+        if self
+            .tabs
+            .iter()
+            .any(|tab| {
+                tab.panes
+                    .iter()
+                    .any(|pane| pane.terminal.wants_initial_prompt_repaint(now))
+            })
+        {
+            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         // 监控：`exec` 由 shell 泵串行执行，在此处轮询结果并驱动自动刷新。
         // 掳出 ui（#207）：无论面板是否可见、无论是否重绘，每帧恰好跑一次。
         self.monitor_panel.update(ctx, self.show_monitor_panel);
@@ -9892,6 +9936,7 @@ impl eframe::App for MistTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        crate::ssh::set_repaint_context(ctx);
         // macOS Option-as-Alt（#207）：首帧拿到 winit 窗口后补设一次（once 标记防重复）。
         #[cfg(target_os = "macos")]
         self.apply_macos_option_as_alt_once(frame);

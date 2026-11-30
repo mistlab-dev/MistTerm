@@ -494,6 +494,10 @@ pub struct TerminalView {
 
     font_size: f32,
     connected_at: Option<Instant>,
+    /// SSH/本机 shell 连上后，是否已经用可见字形画出首屏提示符。
+    /// 未画出之前持续请求短间隔重绘，避免输出已进 VTE 但 UI 睡着、或空 galley
+    /// 被缓存后直到按键才出现提示符。
+    initial_prompt_painted: bool,
     /// #516：本机 shell 刚起来时，conhost 会经 ConPTY 报默认窗口标题
     /// （先是程序完整路径，接着是 `<用户名>: <程序完整路径>`），它合法但没信息量，
     /// 会把我们自己起的标签名顶掉。这里记一个短窗口的截止时刻，窗口内收到的 title
@@ -1204,6 +1208,7 @@ impl TerminalView {
             pending_focus_terminal: false,
             font_size: crate::platform::DEFAULT_TERMINAL_FONT_SIZE,
             connected_at: None,
+            initial_prompt_painted: false,
             title_grace_deadline: None,
             connection_target: None,
             auto_follow_output: true,
@@ -1554,6 +1559,9 @@ impl TerminalView {
 
     fn note_rz_shell_command_submitted(&mut self) {
         self.expect_rz_upload_until = Some(Instant::now() + Duration::from_secs(45));
+        // 上一轮 sz 的残尾窗口若还开着，ZRINIT 会被当成收尾吞掉，选文件后
+        // 远端已切到 X/YMODEM `C`。提交 rz 时先关掉接收残尾。
+        self.lrzsz.end_rx_tail();
     }
 
     fn expect_sz_download_active(&self) -> bool {
@@ -2379,6 +2387,7 @@ impl TerminalView {
                 self.visual_layout_cache = None;
                 self.local_disconnect_intent = false;
                 self.connected_at = None;
+                self.initial_prompt_painted = false;
                 self.agent_audit_degraded = false;
                 self.agent_audit_banner_dismissed = false;
                 self.connection_target = Some((username.to_string(), host.to_string()));
@@ -2468,6 +2477,7 @@ impl TerminalView {
         self.visual_layout_cache = None;
         self.local_disconnect_intent = false;
         self.connected_at = None;
+        self.initial_prompt_painted = false;
         self.agent_audit_degraded = false;
         self.agent_audit_banner_dismissed = false;
         self.connection_target = Some(("local".to_string(), "local".to_string()));
@@ -2561,6 +2571,12 @@ impl TerminalView {
                 ui.ctx().request_repaint_after(Duration::from_millis(
                     crate::terminal::style::TERMINAL_LIVE_REPAINT_MS,
                 ));
+            } else if self.wants_initial_prompt_repaint(Instant::now()) {
+                // Connected 之后提示符常在下一两个分片才到。若这一帧还没画出
+                // 可见字形，不能把唤醒完全交给 SSH 线程的 request_repaint：
+                // 漏一次就会整屏深色直到按键。
+                ui.ctx().request_repaint();
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
             }
         }
 
@@ -2834,6 +2850,27 @@ impl TerminalView {
                         }
                     };
 
+                    // 首屏：有可打印内容且本帧排出了与底色对比足够的可见字形，才算画出来。
+                    // 否则不要把空/同色 galley 留在缓存里，并继续短间隔重绘。
+                    if self.connected && !self.initial_prompt_painted {
+                        let has_printable =
+                            display_owned.chars().any(|ch| !ch.is_whitespace());
+                        let has_glyphs = galley_has_visible_glyphs(&painted_galley);
+                        let contrasts =
+                            galley_contrasts_background(&painted_galley, shell.terminal_bg);
+                        if has_printable && has_glyphs && contrasts {
+                            self.initial_prompt_painted = true;
+                        } else {
+                            if let Some(c) = self.visual_layout_cache.as_mut() {
+                                c.galley = None;
+                            }
+                            if self.wants_initial_prompt_repaint(Instant::now()) {
+                                ui.ctx().request_repaint();
+                                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                            }
+                        }
+                    }
+
                     let prev_scroll_w = ui.spacing().scroll.bar_width;
                     let prev_inactive_fill = ui.visuals().widgets.inactive.bg_fill;
                     ui.spacing_mut().scroll.bar_width = theme.terminal_scroll_bar_width();
@@ -2943,6 +2980,16 @@ impl TerminalView {
                                 select_resp.dragged_by(egui::PointerButton::Primary);
                             let primary_clicked =
                                 select_resp.clicked_by(egui::PointerButton::Primary);
+                            if (primary_clicked || primary_double_clicked)
+                                && self.connected
+                                && !self.initial_prompt_painted
+                            {
+                                // 点击有时不会改 cache key；若空 galley 已被缓存，不强制失效就仍是整屏深色。
+                                self.visual_layout_cache = None;
+                                self.vt_visual_generation =
+                                    self.vt_visual_generation.wrapping_add(1);
+                                ui.ctx().request_repaint();
+                            }
                             let shift_held = ui.input(|i| i.modifiers.shift);
                             ui.visuals_mut().selection.bg_fill = prev_sel_bg;
                             ui.visuals_mut().selection.stroke.color = prev_sel_fg;
@@ -3843,6 +3890,14 @@ impl TerminalView {
                             || (expect_rz_upload && rz_invitation);
 
                         if !self.lrzsz.is_upload_pty_capture() {
+                            if is_rz_upload_handshake
+                                || (self.expect_rz_upload_active()
+                                    && (rz_invitation || zrqinit_in_data))
+                            {
+                                // 上传握手优先于接收残尾：否则上一轮 sz 未关的窗口
+                                // 会把远端 rz 的 ZRINIT 吃掉，选文件后只能收到 'C'。
+                                self.lrzsz.end_rx_tail();
+                            }
                             if self.lrzsz.is_active() || self.lrzsz.has_rx_tail_pending() {
                                 match self.lrzsz.feed_receive(&data) {
                                     crate::ssh::ReceiveFeed::Consumed => continue,
@@ -4040,6 +4095,7 @@ impl TerminalView {
                         self.connected = true;
                         self.connecting_fido2 = false;
                         self.connected_at = Some(Instant::now());
+                        self.initial_prompt_painted = false;
                         self.terminal_wants_keyboard = true;
                         self.terminal_focused = true;
                         self.pending_focus_terminal = true;
@@ -4103,6 +4159,7 @@ impl TerminalView {
                         self.pending_toast_error = Some(msg.clone());
                         self.error_message = Some(msg.clone());
                         self.connected_at = None;
+                        self.initial_prompt_painted = false;
                         self.auto_follow_output = true;
                     }
                     SshMessage::Disconnected { .. } => {
@@ -4116,6 +4173,7 @@ impl TerminalView {
                         }
                         self.connected = false;
                         self.connected_at = None;
+                        self.initial_prompt_painted = false;
                         self.auto_follow_output = true;
                         self.resend_offline_input_dialog_open = false;
                         self.seal_open_capture();
@@ -6043,6 +6101,7 @@ impl TerminalView {
         self.transfer_outgoing = false;
         self.pending_focus_terminal = false;
         self.connected_at = None;
+        self.initial_prompt_painted = false;
         self.terminal_wants_keyboard = false;
         self.terminal_focused = false;
         self.clear_unsent_paste();
@@ -6102,6 +6161,7 @@ impl TerminalView {
         self.transfer_outgoing = false;
         self.pending_focus_terminal = false;
         self.connected_at = None;
+        self.initial_prompt_painted = false;
         self.terminal_wants_keyboard = false;
         self.terminal_focused = false;
         self.clear_unsent_paste();
@@ -6326,6 +6386,32 @@ impl TerminalView {
             }
             None => false,
         }
+    }
+
+    /// SSH 首屏提示符尚未画出时，在连接后的短窗口内持续唤醒重绘。
+    const INITIAL_PROMPT_PAINT_GRACE: Duration = Duration::from_secs(8);
+
+    pub fn wants_initial_prompt_repaint(&self, now: Instant) -> bool {
+        Self::should_keep_awaiting_initial_prompt(
+            self.connected,
+            self.initial_prompt_painted,
+            self.connected_at,
+            now,
+        )
+    }
+
+    fn should_keep_awaiting_initial_prompt(
+        connected: bool,
+        painted: bool,
+        connected_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if !connected || painted {
+            return false;
+        }
+        connected_at
+            .map(|t| now.saturating_duration_since(t) <= Self::INITIAL_PROMPT_PAINT_GRACE)
+            .unwrap_or(false)
     }
 
     /// 取走待上报的连接结果(`success`, `host`)。
@@ -8320,6 +8406,47 @@ mod terminal_galley_cache_tests {
     #[test]
     fn printable_glyph_ready_galley_is_cached() {
         assert!(should_cache_terminal_galley(true, true, true, false));
+    }
+
+    #[test]
+    fn first_prompt_watchdog_stays_armed_until_painted_or_grace_elapses() {
+        let now = Instant::now();
+        assert!(TerminalView::should_keep_awaiting_initial_prompt(
+            true,
+            false,
+            Some(now),
+            now,
+        ));
+        assert!(TerminalView::should_keep_awaiting_initial_prompt(
+            true,
+            false,
+            Some(now - Duration::from_secs(7)),
+            now,
+        ));
+        assert!(!TerminalView::should_keep_awaiting_initial_prompt(
+            true,
+            false,
+            Some(now - Duration::from_secs(9)),
+            now,
+        ));
+        assert!(!TerminalView::should_keep_awaiting_initial_prompt(
+            true,
+            true,
+            Some(now),
+            now,
+        ));
+        assert!(!TerminalView::should_keep_awaiting_initial_prompt(
+            false,
+            false,
+            Some(now),
+            now,
+        ));
+        assert!(!TerminalView::should_keep_awaiting_initial_prompt(
+            true,
+            false,
+            None,
+            now,
+        ));
     }
 
     #[test]

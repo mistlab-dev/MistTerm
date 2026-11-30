@@ -134,7 +134,6 @@ pub fn merge_rhai_context(
         m.insert("port".into(), s.port.to_string());
         m.insert("session".into(), s.name.clone());
         m.insert("session_name".into(), s.name.clone());
-        m.insert("name".into(), s.name.clone());
     }
     for (k, v) in user {
         m.insert(k.clone(), v.clone());
@@ -303,5 +302,34 @@ mod tests {
             expand_rhai_blocks("{{ unix_ts }}", &m).unwrap(),
             "fixed"
         );
+    }
+
+    #[test]
+    fn rhai_context_maps_session_aliases_but_not_name() {
+        let s = SessionConfig {
+            id: "1".into(),
+            name: "生产".into(),
+            group: "g".into(),
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "alice".into(),
+            password: String::new(),
+            private_key_path: String::new(),
+            last_connected_at: None,
+            ..SessionConfig::default()
+        };
+        let ctx = merge_rhai_context(Some(&s), &HashMap::new());
+        assert_eq!(ctx.get("session").map(String::as_str), Some("生产"));
+        assert_eq!(ctx.get("session_name").map(String::as_str), Some("生产"));
+        assert_eq!(ctx.get("host").map(String::as_str), Some("10.0.0.1"));
+        assert_eq!(ctx.get("user").map(String::as_str), Some("alice"));
+        assert!(
+            !ctx.contains_key("name"),
+            "<name> / Rhai name must not auto-bind to the session name"
+        );
+        let mut extras = HashMap::new();
+        extras.insert("name".into(), "world".into());
+        let ctx = merge_rhai_context(Some(&s), &extras);
+        assert_eq!(ctx.get("name").map(String::as_str), Some("world"));
     }
 }

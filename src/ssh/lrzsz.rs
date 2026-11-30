@@ -170,10 +170,25 @@ fn rest_has_shell_restore_evidence(rest: &[u8]) -> bool {
         return true;
     }
     let mut cur = rest;
-    while cur.first() == Some(&b'\r') {
+    // 窗口内 `00` 后面经常先到 CR/LF，再才是 OSC / 着色 CSI / 提示符。
+    // 只跳 CR、不跳 LF 时，单独到达的 `00` 会在下一片 `\r\n` 或 `\n`+ESC
+    // 上被当成普通「00 行」放行。空白本身不是恢复证据；跳过后仍要看到
+    // ESC 或提示符片段才算。
+    while cur.first().is_some_and(|&b| rx_line_fill_byte(b)) {
         cur = &cur[1..];
     }
     starts_with_bracketed_paste_csi(cur) || cur.first() == Some(&0x1b)
+}
+
+/// 整段都是 CR/LF/空白，不含字面 `00` 或协议字节。
+fn is_line_fill_only(data: &[u8]) -> bool {
+    !data.is_empty() && data.iter().copied().all(rx_line_fill_byte)
+}
+
+/// 远端又开了一轮 ZMODEM（`sz` 的 ZRQINIT 或 `rz` 的 ZRINIT 邀请）。
+/// 残尾窗口仍开着时，这些字节属于新会话，不得当成上一轮 `sz` 的收尾吞掉。
+fn is_new_zmodem_session_start(data: &[u8]) -> bool {
+    detect_rz_pty_invitation(data) || parse_zrqinit_packet(data)
 }
 
 /// 已确认吞下的残尾里是否已有充分协议证据（`**` / ZDLE / ZFIN ZHEX）。
@@ -295,10 +310,17 @@ fn classify_rx_residue_prefix(
                     // 只吞字面 `0`/`00`，ESC/提示符留给 VTE。
                     return ResiduePrefix::Commit(start + zero_n);
                 }
-                if after_zeros.is_empty() && fill == 0 && start == 0 {
-                    return ResiduePrefix::HoldZeros(zero_n);
+                let after_is_fill_only = after_zeros.iter().copied().all(rx_line_fill_byte);
+                // 窗口内单独到达的 `00`，以及 `00` 后只跟 CR/LF/空白：先按住。
+                // 旧逻辑把 `00\r\n` 直接判成普通「00 行」并结束窗口，bash 在
+                // 恢复提示符前又常先发 CR/LF，于是提示符前会贴上已放行的 `00`。
+                if after_is_fill_only
+                    && (within_window
+                        || (after_zeros.is_empty() && fill == 0 && start == 0))
+                {
+                    return ResiduePrefix::HoldZeros(start + zero_n + after_zeros.len());
                 }
-                // `00\r\n`、其它 hex 正文：不是残尾。
+                // 窗口外的 `00\r\n`、其它 hex 正文：不是残尾。
                 return ResiduePrefix::None;
             }
             // 其它 hex 正文：不是残尾。
@@ -936,6 +958,14 @@ impl LrzszTransfer {
         }
     }
 
+    /// 结束 `sz` 接收残尾窗口。用户接着执行 `rz`、或已确认开始上传握手时调用，
+    /// 避免把新一轮 ZRINIT/ZRQINIT 当成上一轮收尾吃掉。
+    pub fn end_rx_tail(&self) {
+        if let Ok(mut g) = self.recv_side.lock() {
+            *g = None;
+        }
+    }
+
     /// 处理接收到的 ZMODEM 数据，并给出「本段该不该显示」的结论。
     ///
     /// MistTerm (#458)：`SessionComplete` 之后仍保留会话一小段时间，
@@ -965,6 +995,15 @@ impl LrzszTransfer {
                 let within_window = session
                     .ended_at
                     .is_some_and(|t| t.elapsed() <= RX_TAIL_WINDOW);
+                // ZRINIT/ZRQINIT 以 `**` 开头，分类器会当成上一轮协议残尾 Commit。
+                // 必须在分类前识别新会话，否则用户接着 rz 时握手包会被吃掉。
+                let skip = leftover_ascii_zero_prefix(&combined);
+                if is_new_zmodem_session_start(&combined)
+                    || is_new_zmodem_session_start(&combined[skip..])
+                {
+                    session.uncertain_hold.clear();
+                    tail_result = Some((ReceiveFeed::Passthrough { data: combined }, true));
+                } else {
                 let budget = RX_TAIL_RESIDUE_CAP.saturating_sub(session.residue.len());
                 let prior = residue_has_protocol_evidence(&session.residue);
                 tail_result = Some(match classify_rx_residue_prefix(
@@ -998,24 +1037,36 @@ impl LrzszTransfer {
                         (ReceiveFeed::Consumed, false)
                     }
                     ResiduePrefix::None => {
-                        let restore = rest_has_shell_restore_evidence(&combined);
-                        let had_held = !session.uncertain_hold.is_empty();
-                        let mut out = std::mem::take(&mut session.uncertain_hold);
-                        if restore {
-                            // 下一分片是 ESC 序列 / 提示符：先前按住的 `00` 是残尾，丢弃。
-                            out.clear();
-                        }
-                        // 下一分片是普通正文：把按住的 `00` 放回显示，不得误吞。
-                        out.extend_from_slice(&combined);
-                        // 普通输出已开始（或提示符已恢复）：停止再扫残尾。
-                        let clear = !restore || prompt_fragment_pos(&combined).is_some();
-                        if had_held && restore {
-                            (ReceiveFeed::Stripped { rest: out }, clear)
+                        if within_window && is_line_fill_only(&combined) {
+                            // 残尾窗口内单独到达的 CR/LF/空白：可以给 VTE 换行，
+                            // 但不得结束窗口，也不得把已按住的 `00` 放行。
+                            (ReceiveFeed::Passthrough { data: combined }, false)
+                        } else if is_new_zmodem_session_start(&combined) {
+                            // 远端又开了一轮 ZMODEM（典型：用户接着执行 rz）。
+                            // 不得把 ZRINIT/ZRQINIT 当成上一轮 sz 的收尾吃掉。
+                            session.uncertain_hold.clear();
+                            (ReceiveFeed::Passthrough { data: combined }, true)
                         } else {
-                            (ReceiveFeed::Passthrough { data: out }, clear)
+                            let restore = rest_has_shell_restore_evidence(&combined);
+                            let had_held = !session.uncertain_hold.is_empty();
+                            let mut out = std::mem::take(&mut session.uncertain_hold);
+                            if restore {
+                                // 下一分片是 ESC 序列 / 提示符：先前按住的 `00` 是残尾，丢弃。
+                                out.clear();
+                            }
+                            // 下一分片是普通正文：把按住的 `00` 放回显示，不得误吞。
+                            out.extend_from_slice(&combined);
+                            // 普通输出已开始（或提示符已恢复）：停止再扫残尾。
+                            let clear = !restore || prompt_fragment_pos(&combined).is_some();
+                            if had_held && restore {
+                                (ReceiveFeed::Stripped { rest: out }, clear)
+                            } else {
+                                (ReceiveFeed::Passthrough { data: out }, clear)
+                            }
                         }
                     }
                 });
+                }
             }
         }
         if let Some((feed, clear)) = tail_result {
@@ -1709,7 +1760,16 @@ mod tests {
             rx_residue_prefix_len(b"00000000  61 62 63 64\n", RX_TAIL_RESIDUE_CAP),
             0
         );
-        assert_eq!(rx_residue_prefix_len(b"00\r\n", RX_TAIL_RESIDUE_CAP), 0);
+        // 窗口外（传输结束已久）的字面 `00` 行仍保留；窗口内先按住，等提示符。
+        assert_eq!(
+            rx_residue_prefix_len_at(b"00\r\n", RX_TAIL_RESIDUE_CAP, false, false),
+            0
+        );
+        assert_eq!(
+            rx_residue_prefix_len(b"00\r\n", RX_TAIL_RESIDUE_CAP),
+            4,
+            "within the tail window, 00 + CR/LF must be held, not released as a 00 line"
+        );
         assert_eq!(rx_residue_prefix_len(b"cafe\r\n", RX_TAIL_RESIDUE_CAP), 0);
         // 任意 hex 粘在提示符前也不够当协议证据。
         assert_eq!(
@@ -2034,5 +2094,81 @@ mod tests {
             other => panic!("expected bash restore prompt without 00, got {other:?}"),
         }
         assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_holds_00_then_newline_then_drops_before_prompt() {
+        // GUI 点查常见拆片：SessionComplete 后先到单独 `00`，再是 bash 的 CR/LF，
+        // 然后才是提示符。不得在换行片上把按住的 `00` 当成普通行放行。
+        let lrzsz = transfer_after_session_complete();
+        assert_eq!(lrzsz.feed_receive(b"00"), ReceiveFeed::Consumed);
+        assert!(lrzsz.has_rx_tail_pending());
+        match lrzsz.feed_receive(b"\r\n") {
+            ReceiveFeed::Passthrough { data } => {
+                assert_eq!(data, b"\r\n");
+                assert!(!data.starts_with(b"00"));
+            }
+            other => panic!("newline-only chunk should passthrough without held 00, got {other:?}"),
+        }
+        assert!(
+            lrzsz.has_rx_tail_pending(),
+            "CR/LF alone must not end the residue window"
+        );
+        match lrzsz.feed_receive(PROMPT) {
+            ReceiveFeed::Stripped { rest } | ReceiveFeed::Passthrough { data: rest } => {
+                assert_eq!(rest, PROMPT);
+                assert!(!rest.starts_with(b"00"));
+            }
+            other => panic!("expected clean prompt after held 00 + newline, got {other:?}"),
+        }
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_holds_00_crlf_chunk_then_strips_before_color_prompt() {
+        let lrzsz = transfer_after_session_complete();
+        assert_eq!(lrzsz.feed_receive(b"00\r\n"), ReceiveFeed::Consumed);
+        assert!(lrzsz.has_rx_tail_pending());
+        match lrzsz.feed_receive(&color_prompt()) {
+            ReceiveFeed::Stripped { rest } | ReceiveFeed::Passthrough { data: rest } => {
+                assert_eq!(rest, color_prompt());
+                assert!(!rest.starts_with(b"00"));
+            }
+            other => panic!("expected color prompt without leftover 00, got {other:?}"),
+        }
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_does_not_swallow_rz_invitation_as_sz_residue() {
+        // 上一轮 sz 的残尾窗口还开着时，用户执行 rz，远端发来 ZRINIT（Windows
+        // ASCII `**B01…`）。这是新会话，不得被当成 ZFIN 收尾吃掉。
+        let lrzsz = transfer_after_session_complete();
+        assert_eq!(lrzsz.feed_receive(b"00"), ReceiveFeed::Consumed);
+        assert!(lrzsz.has_rx_tail_pending());
+        let invitation = b"**B0100000063f694";
+        match lrzsz.feed_receive(invitation) {
+            ReceiveFeed::Passthrough { data } => {
+                assert_eq!(data, invitation);
+                assert!(!data.starts_with(b"00"));
+            }
+            other => panic!("rz invitation must passthrough for upload handshake, got {other:?}"),
+        }
+        assert!(
+            !lrzsz.has_rx_tail_pending(),
+            "new ZMODEM session must close the previous receive residue window"
+        );
+    }
+
+    #[test]
+    fn test_end_rx_tail_clears_pending_residue_window() {
+        let lrzsz = transfer_after_session_complete();
+        assert!(lrzsz.has_rx_tail_pending());
+        lrzsz.end_rx_tail();
+        assert!(!lrzsz.has_rx_tail_pending());
+        match lrzsz.feed_receive(b"00") {
+            ReceiveFeed::Passthrough { data } => assert_eq!(data, b"00"),
+            other => panic!("after end_rx_tail, leftover 00 is ordinary output, got {other:?}"),
+        }
     }
 }
