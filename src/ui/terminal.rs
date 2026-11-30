@@ -196,6 +196,18 @@ fn should_cache_terminal_galley(
     !has_printable || (has_visible_glyphs && contrasts_bg)
 }
 
+/// 全网格高度的 galley 含大量空行。若按 `galley.size().y` 计算
+/// `vertical_scroll_offset`，首屏提示符在第 0 行也会被向上卷出 clip
+/// （CPU 侧 `show()` 已记 first visible paint，GL / X11 窗格却是空的，
+/// 光标 `cursor_in_clip=false`；打 `x` 仍在被裁掉的第 0 行；Enter 后
+/// 新提示符落到 clip 内才出现）。只用到光标/最后有字形的行底来计算
+/// 需要钉住底边的偏移。
+fn terminal_visual_scroll_offset(galley_h: f32, view_content_h: f32, used_bottom: f32) -> f32 {
+    let overflow = (galley_h - view_content_h).max(0.0);
+    let used_overflow = (used_bottom - view_content_h).max(0.0);
+    overflow.min(used_overflow)
+}
+
 /// Host 侧可点区间，来自 `ModuleAction::DecorateLink`。渲染与点击都认它，模块不碰 egui。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DisplaySpan {
@@ -2965,9 +2977,30 @@ impl TerminalView {
                                 ui.set_min_height(scroll_h);
                                 ui.set_max_height(scroll_h);
                                 // 钉在「视口减去一行留白」上，最后一行提示符和窗口底边隔开。
+                                // 不要用整张 galley 的高度：它含满屏空行，会把第 0 行
+                                // 的首屏提示符卷出 clip。
                                 let view_content_h = (scroll_h - bottom_pad).max(1.0);
-                                let overflow =
-                                    (painted_galley.size().y - view_content_h).max(0.0);
+                                let used_bottom = self
+                                    .terminal
+                                    .viewport_cursor()
+                                    .and_then(|cur| painted_galley.rows.get(cur.row))
+                                    .map(|row| row.rect().max.y)
+                                    .or_else(|| {
+                                        painted_galley.rows.iter().rev().find_map(|row| {
+                                            let has = !row.visuals.glyph_vertex_range.is_empty()
+                                                || row
+                                                    .glyphs
+                                                    .iter()
+                                                    .any(|g| !g.uv_rect.is_nothing());
+                                            has.then_some(row.rect().max.y)
+                                        })
+                                    })
+                                    .unwrap_or(0.0);
+                                let overflow = terminal_visual_scroll_offset(
+                                    painted_galley.size().y,
+                                    view_content_h,
+                                    used_bottom,
+                                );
                                 egui::ScrollArea::vertical()
                         .id_salt("terminal_scroll")
                         .auto_shrink([false, false])
@@ -8803,6 +8836,25 @@ mod terminal_galley_cache_tests {
         });
         // fonts 排版会写入图集增量；测试不实际上屏，必须清掉以免 drop 时 panic。
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn first_screen_prompt_on_row_zero_is_not_scrolled_out_of_clip() {
+        // 全网格 galley 840、视口 800 时，旧公式 overflow=40，会把第 0 行
+        // （高 15）卷到 clip 之上。
+        assert_eq!(terminal_visual_scroll_offset(840.0, 800.0, 15.0), 0.0);
+        // Enter 后两三行仍全部落在视口内。
+        assert_eq!(terminal_visual_scroll_offset(840.0, 800.0, 45.0), 0.0);
+    }
+
+    #[test]
+    fn full_viewport_cursor_still_pins_the_bottom() {
+        // 光标在最后一行时，仍按底边留白需要的偏移钉住。
+        assert_eq!(terminal_visual_scroll_offset(840.0, 800.0, 840.0), 40.0);
+        // 内容刚超出视口一点点时，只卷超出的部分，不要按空行高度多卷。
+        assert_eq!(terminal_visual_scroll_offset(840.0, 800.0, 810.0), 10.0);
+        // 没有已用内容时不要滚动。
+        assert_eq!(terminal_visual_scroll_offset(840.0, 800.0, 0.0), 0.0);
     }
 }
 
