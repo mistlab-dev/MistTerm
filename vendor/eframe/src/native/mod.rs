@@ -11,6 +11,7 @@ pub(crate) mod macos;
 pub mod file_storage;
 
 pub(crate) mod winit_integration;
+pub(crate) mod repaint_schedule;
 
 #[cfg(feature = "glow")]
 mod glow_integration;

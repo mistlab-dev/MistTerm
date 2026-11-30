@@ -6,7 +6,7 @@
 //! like removing a bunch of `unwraps`.
 
 use core::{cell::RefCell, num::NonZeroU32};
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 use egui_winit::ActionRequested;
 use parking_lot::Mutex;
@@ -31,7 +31,10 @@ use crate::{
     App, AppCreator, CreationContext, NativeOptions, Result, Storage,
     native::{
         epi_integration::EpiIntegration,
-        winit_integration::{EventResult, PassMode, sleep_if_invisible_or_minimized},
+        repaint_schedule::{requested_repaint_delay, scheduled_wake},
+        winit_integration::{
+            EventResult, PassMode, is_invisible_or_minimized, sleep_if_invisible_or_minimized,
+        },
     },
 };
 
@@ -751,19 +754,25 @@ impl WgpuWinitRunning<'_> {
                 }
             }
 
-            sleep_if_invisible_or_minimized(
-                shared
-                    .borrow()
-                    .viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
+            let window = shared
+                .borrow()
+                .viewports
+                .get(&viewport_id)
+                .and_then(|viewport| viewport.window.clone());
+            sleep_if_invisible_or_minimized(window.as_deref());
 
-            return Ok(if integration.should_close() {
-                EventResult::CloseRequested
-            } else {
-                EventResult::Wait
-            });
+            let hidden = window.as_deref().is_some_and(is_invisible_or_minimized);
+            let delay = integration
+                .egui_ctx
+                .has_requested_repaint()
+                .then_some(Duration::ZERO);
+            return Ok(scheduled_wake(
+                integration.should_close(),
+                hidden,
+                delay,
+                Instant::now(),
+            )
+            .into_event_result(window_id));
         }
 
         // ------------------------------------------------------------
@@ -909,11 +918,17 @@ impl WgpuWinitRunning<'_> {
 
         sleep_if_invisible_or_minimized(window.map(|window| window.as_ref()));
 
-        if integration.should_close() {
-            Ok(EventResult::CloseRequested)
-        } else {
-            Ok(EventResult::Wait)
-        }
+        let delay = viewport_output
+            .get(&viewport_id)
+            .and_then(|output| requested_repaint_delay(output.repaint_delay));
+        let hidden = window.is_some_and(|w| is_invisible_or_minimized(w));
+        Ok(scheduled_wake(
+            integration.should_close(),
+            hidden,
+            delay,
+            Instant::now(),
+        )
+        .into_event_result(window_id))
     }
 
     fn on_window_event(
@@ -1357,7 +1372,7 @@ fn handle_viewport_output(
             builder,
             viewport_ui_cb,
             commands,
-            repaint_delay: _, // ignored - we listened to the repaint callback instead
+            repaint_delay: _, // honored via scheduled_wake after the pass
         },
     ) in viewport_output.clone()
     {

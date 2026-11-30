@@ -9,7 +9,7 @@
 #![expect(clippy::unwrap_used)]
 
 use core::{cell::RefCell, num::NonZeroU32};
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{rc::Rc, sync::Arc, time::{Duration, Instant}};
 
 use egui_winit::ActionRequested;
 use glutin::{
@@ -36,7 +36,11 @@ use log::warn;
 
 use super::{
     epi_integration, event_loop_context,
-    winit_integration::{EventResult, PassMode, UserEvent, WinitApp, create_egui_context},
+    repaint_schedule::{requested_repaint_delay, scheduled_wake},
+    winit_integration::{
+        EventResult, PassMode, UserEvent, WinitApp, create_egui_context,
+        is_invisible_or_minimized,
+    },
 };
 use crate::epaint::textures::TexturesDelta;
 use crate::{
@@ -739,19 +743,27 @@ impl GlowWinitRunning<'_> {
                 }
             }
 
-            sleep_if_invisible_or_minimized(
-                self.glutin
-                    .borrow()
-                    .viewports
-                    .get(&viewport_id)
-                    .and_then(|viewport| viewport.window.as_deref()),
-            );
+            let window = self
+                .glutin
+                .borrow()
+                .viewports
+                .get(&viewport_id)
+                .and_then(|viewport| viewport.window.clone());
+            sleep_if_invisible_or_minimized(window.as_deref());
 
-            return Ok(if self.integration.should_close() {
-                EventResult::CloseRequested
-            } else {
-                EventResult::Wait
-            });
+            let hidden = window.as_deref().is_some_and(is_invisible_or_minimized);
+            let delay = self
+                .integration
+                .egui_ctx
+                .has_requested_repaint()
+                .then_some(Duration::ZERO);
+            return Ok(scheduled_wake(
+                self.integration.should_close(),
+                hidden,
+                delay,
+                Instant::now(),
+            )
+            .into_event_result(window_id));
         }
 
         // HACK: In order to get the right clear_color, the system theme needs to be set, which
@@ -970,11 +982,16 @@ impl GlowWinitRunning<'_> {
 
         sleep_if_invisible_or_minimized(Some(&window));
 
-        if integration.should_close() {
-            Ok(EventResult::CloseRequested)
-        } else {
-            Ok(EventResult::Wait)
-        }
+        let delay = viewport_output
+            .get(&viewport_id)
+            .and_then(|output| requested_repaint_delay(output.repaint_delay));
+        Ok(scheduled_wake(
+            integration.should_close(),
+            is_invisible_or_minimized(&window),
+            delay,
+            Instant::now(),
+        )
+        .into_event_result(window.id()))
     }
 
     fn on_window_event(
@@ -1566,7 +1583,7 @@ impl GlutinWindowContext {
                 builder,
                 viewport_ui_cb,
                 commands,
-                repaint_delay: _, // ignored - we listened to the repaint callback instead
+                repaint_delay: _, // honored via event_result_after_pass / scheduled_wake
             },
         ) in viewport_output.clone()
         {

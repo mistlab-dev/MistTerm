@@ -22,6 +22,8 @@ pub mod layout_util;
 pub mod icons;
 pub mod chrome;
 pub mod app;
+#[cfg(test)]
+mod eframe_repaint_schedule;
 pub mod terminal;
 pub mod tab_pane;
 pub mod terminal_keys;

@@ -14,6 +14,9 @@ use crate::{
     Result, epi,
     native::{
         event_loop_context,
+        repaint_schedule::{
+            control_flow_from_next_wake, overdue_pass_mode, visible_redraw_deadline,
+        },
         winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
     },
 };
@@ -26,14 +29,10 @@ use crate::{
 /// See <https://github.com/emilk/egui/issues/7776>.
 const INVISIBLE_WINDOW_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long to wait for a requested `RedrawRequested` before running the app logic anyway.
-///
-/// On Wayland, `RedrawRequested` waits for the compositor's frame callback, and compositors
-/// may withhold those from a window that isn't shown (e.g. one covered by a fullscreen window),
-/// without telling us that it is occluded. Nothing we paint would be shown, and presenting could
-/// block, so until the compositor asks for a frame again we only run [`crate::App::logic`].
-/// See <https://github.com/emilk/egui/issues/5136>.
-const MISSED_REDRAW_TIMEOUT: Duration = Duration::from_millis(250);
+/// Upstream waits 250ms for `RedrawRequested` before running `PassMode::LogicOnly`.
+/// Visible windows in this fork instead use
+/// [`super::repaint_schedule::VISIBLE_REDRAW_FALLBACK`] (16ms) and run Full when
+/// the deadline expires. See `MISTTERM_PATCH.md` and <https://github.com/emilk/egui/issues/5136>.
 
 // ----------------------------------------------------------------------------
 fn create_event_loop(native_options: &mut epi::NativeOptions) -> Result<EventLoop<UserEvent>> {
@@ -230,9 +229,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         // busy-loops a whole CPU core.
                         // See https://github.com/emilk/egui/issues/8326.
                         window.request_redraw();
+                        // Visible windows must not sleep on ControlFlow::Wait for a
+                        // compositor-gated RedrawRequested. Arm a short Full fallback.
+                        let deadline = visible_redraw_deadline(now);
                         self.windows_redraw_deadlines
                             .entry(*window_id)
-                            .or_insert(now + MISSED_REDRAW_TIMEOUT);
+                            .and_modify(|t| *t = (*t).min(deadline))
+                            .or_insert(deadline);
                     }
                 } else {
                     log::trace!("No window found for {window_id:?}");
@@ -288,10 +291,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 // hidden), run a Full pass when the deadline expires. Glow already
                 // uses SwapInterval::DontWait on Wayland, so presenting should not
                 // block. Hidden/minimized windows keep the upstream LogicOnly path.
-                let mode = match self.winit_app.window(window_id) {
-                    Some(window) if !is_invisible_or_minimized(&window) => PassMode::Full,
-                    _ => PassMode::LogicOnly,
-                };
+                let hidden = self
+                    .winit_app
+                    .window(window_id)
+                    .is_none_or(|window| is_invisible_or_minimized(&window));
+                let mode = overdue_pass_mode(hidden);
                 log::trace!("RedrawRequested is overdue for {window_id:?}: running {mode:?}");
                 let event_result =
                     self.winit_app
@@ -311,10 +315,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         )
         .min()
         .copied();
-        event_loop.set_control_flow(match next_repaint_time {
-            Some(next_repaint_time) => ControlFlow::WaitUntil(next_repaint_time),
-            None => ControlFlow::Wait,
-        });
+        event_loop.set_control_flow(control_flow_from_next_wake(next_repaint_time));
     }
 }
 

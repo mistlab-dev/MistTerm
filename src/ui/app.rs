@@ -9870,17 +9870,19 @@ impl MistTermApp {
 
 /// 请求一次真正的 Full 绘制，而不是只排队 egui 逻辑。
 ///
-/// `ctx.request_repaint()` 只会发出 `UserEvent::RequestRepaint`，最终调用
-/// `Window::request_redraw()`。若合成器扣住 `RedrawRequested`（超过 eframe
-/// 0.37 的 250ms `MISSED_REDRAW_TIMEOUT`），上游会走 `PassMode::LogicOnly`：
-/// 只跑 `App::logic`，不跑 `App::ui` / `TerminalView::show`，画面停在上一帧
-///（Connected + 绿点 + 深色终端）。按键同样只是再要一次 `request_redraw()`，
-/// `run_logic` 不会把新输入写进 `Context`，`x` 会停在 `pending_raw_input` 里，
-/// 直到一次 Full 才进 PTY。
+/// `ctx.request_repaint()` 只会发出 `UserEvent::RequestRepaint`。那条路径不能
+/// 单独依赖：合成器扣住 `RedrawRequested`（Wayland 在已发出 frame callback
+/// 时不会再派发重绘）后，若 UserEvent 被当成 outdated 丢掉，或
+/// `request_repaint_after(16ms)` 因 delay 已是 0 而被 egui 合并掉，事件循环会
+/// 落到 `ControlFlow::Wait` 一直睡到按键。`Window::request_redraw()` 本身也
+/// 不会给 eframe 武装 `WaitUntil`。
 ///
-/// 这里同时：native `Window::request_redraw()`（不经过 outdated UserEvent 过滤），
-/// 以及 `RequestPaintWhileHidden`（窗口若被误判为不可见，Full 时仍跑 ui）。
-/// 可见窗口上逾期的 `RedrawRequested` 由 vendor/eframe 改为走 Full。
+/// vendor/eframe 现在根据本轮 `repaint_delay` / `has_requested_repaint` 同步
+/// 返回 `EventResult::RepaintAt`，给可见窗口武装 16ms `WaitUntil`；到期仍未
+/// 收到 `RedrawRequested` 则直接走 Full。这里仍然：`request_repaint` 把
+/// delay 置零（这样 pass 结果一定带上立即重绘），native `request_redraw`，
+/// 以及 `RequestPaintWhileHidden`。`request_repaint_after(16ms)` 紧跟在
+/// `request_repaint()` 之后通常不会再发 UserEvent，真正的 16ms 定时器在 eframe。
 fn request_full_paint(ctx: &egui::Context, frame: &eframe::Frame) {
     ctx.request_repaint();
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -9936,14 +9938,11 @@ impl eframe::App for MistTermApp {
         // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
         crate::ssh::set_repaint_context(ctx);
         // eframe 0.37 在错过 RedrawRequested（例如 Wayland 合成器迟迟不给
-        // frame callback，见 eframe `PassMode::LogicOnly` / `MISSED_REDRAW_TIMEOUT`）
-        // 时只会跑 App::logic，不跑 ui / TerminalView::show。原先只在 show()
-        // 或非活动窗格的 pump_ssh_only 里抽 SSH 队列，首屏提示符会停在通道里：
-        // 标签已经 Connected、绿点已亮，终端却整块深色，直到按键强制一次 Full
-        // 绘制才把已经到达的提示符画出来；唤醒键的回显还要再等下一次 ui，
-        // 看起来就像「打字后才出提示符，唤醒命令和输出不显示」。
-        // 在每次 logic 滴答（含 LogicOnly）抽走所有窗格的队列，再请求重绘把
-        // 已经写入 VTE 的提示符画出来。不把唤醒完全交给 8s 重绘看门狗。
+        // frame callback）时，上游只会跑 App::logic。原先只在 show() 或非活动
+        // 窗格的 pump_ssh_only 里抽 SSH 队列，首屏提示符会停在通道里。
+        // 在每次 logic 滴答抽走所有窗格的队列，再 request_full_paint：vendor
+        // eframe 会为可见窗口武装 16ms WaitUntil，不依赖合成器再派发
+        // RedrawRequested，也不依赖按键。不把唤醒完全交给 8s 重绘看门狗。
         let theme = self.theme_manager.current_theme().clone();
         let mut ssh_dirty = false;
         for tab in &mut self.tabs {
