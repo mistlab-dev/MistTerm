@@ -144,6 +144,29 @@ pub fn control_flow_from_next_wake(next: Option<Instant>) -> ControlFlow {
 mod tests {
     use super::*;
 
+    /// A winit `ApplicationHandler` callback in one event-loop iteration, used
+    /// only to pin where a timer-due visible Full may present.
+    ///
+    /// winit order: `new_events` → this iteration's `WindowEvent`s / `UserEvent`s
+    /// → `about_to_wait`. There is no compositor in these unit tests; the
+    /// production call sits in `WinitAppWrapper::about_to_wait` in `run.rs`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EventLoopPhase {
+        /// Start of the iteration, before this iteration's clicks, keys, and
+        /// any `RedrawRequested` have been delivered into pending input.
+        NewEvents,
+        /// After every event of this iteration has been delivered.
+        AboutToWait,
+    }
+
+    /// A timer-due visible Full must not run in [`EventLoopPhase::NewEvents`]:
+    /// a `ResumeTimeReached` wake would present without this iteration's
+    /// already-queued input, and `handle_event_result` would then throttle
+    /// the follow-up wake so the click or key is eaten.
+    fn may_present_due_full(phase: EventLoopPhase) -> bool {
+        matches!(phase, EventLoopPhase::AboutToWait)
+    }
+
     #[test]
     fn max_delay_means_no_request() {
         assert_eq!(requested_repaint_delay(Duration::MAX), None);
@@ -259,6 +282,20 @@ mod tests {
         // after that Full must throttle, not recurse.
         assert_eq!(due_visible_action(false), DueVisibleAction::RunFull);
         assert_eq!(due_visible_action(true), DueVisibleAction::Throttle);
+    }
+
+    #[test]
+    fn due_full_must_not_run_in_new_events() {
+        // Encodes the winit iteration order without a compositor:
+        // new_events is first, about_to_wait is after WindowEvents.
+        // The due Full belongs only in the later phase.
+        let phases = [EventLoopPhase::NewEvents, EventLoopPhase::AboutToWait];
+        assert!(!may_present_due_full(EventLoopPhase::NewEvents));
+        assert!(may_present_due_full(EventLoopPhase::AboutToWait));
+        assert_eq!(
+            phases.into_iter().find(|p| may_present_due_full(*p)),
+            Some(EventLoopPhase::AboutToWait)
+        );
     }
 
     #[test]

@@ -345,7 +345,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         if self.redraw_check_depth == 1 {
             // A Full pass in this stack often returns RepaintAt(now) because
             // request_repaint() is delay 0. If we leave that in the map, the
-            // next new_events / WaitUntil(now) would immediately Full again
+            // next about_to_wait / WaitUntil(now) would immediately Full again
             // and spin. Clamp those times out by 16ms. Do not invent a wake
             // for a window that did not ask for another paint.
             let now = Instant::now();
@@ -465,11 +465,24 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         });
     }
 
-    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
             log::trace!("Woke up to check next_repaint_time");
         }
+        // Do not run a due Full here. winit delivers this iteration's
+        // WindowEvents (clicks, keys, RedrawRequested) *after* new_events.
+        // A ResumeTimeReached wake that presents first would paint without
+        // that pending input; handle_event_result would then throttle the
+        // follow-up wake and the click or key would be eaten. The due-path
+        // Full runs in about_to_wait instead.
+    }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // All WindowEvents and UserEvents of this iteration have already
+        // been delivered into pending input. A visible window whose
+        // next-repaint instant is due presents itself here, so a compositor
+        // that withholds RedrawRequested still self-wakes, but not ahead of
+        // this iteration's input.
         self.check_redraw_requests(event_loop);
     }
 

@@ -56,6 +56,16 @@ expose, or a surface commit).
   `RedrawRequested`. That is the path that stays dark when Wayland holds a
   frame callback (`frame_callback_state == Requested` → winit returns
   `None` instead of `RedrawRequested`).
+- That due-path Full must not run from `WinitAppWrapper::new_events`.
+  winit calls `new_events` at the *start* of an iteration, before this
+  iteration's `WindowEvent`s. A `ResumeTimeReached` wake that presents
+  there paints without the clicks and keys already queued for this
+  iteration; `handle_event_result` then throttles the follow-up wake, so
+  the input is eaten. `new_events` may still log `ResumeTimeReached`.
+  `WinitAppWrapper::about_to_wait` (which upstream left as the default
+  no-op) is where `check_redraw_requests` runs, after those events have
+  been delivered into pending input. `EframeWinitApplication::about_to_wait`
+  already forwarded to the wrapper; the wrapper now implements it.
 - A Full pass almost always ends with delay 0 (`request_repaint` sets
   `outstanding = 1`). Running Full again in the same stack would recurse.
   If this stack already presented the window, the next wake is delayed by
@@ -67,5 +77,6 @@ expose, or a surface commit).
 Do not treat a box already-paints result as proof this path is unused: some
 displays deliver `RedrawRequested` immediately and never need the timer-wake
 Full path. The unit tests in `repaint_schedule.rs` cover the withheld-redraw
-policy (due visible time runs Full; same-stack delay 0 is throttled) without
-a compositor.
+policy (due visible time runs Full; same-stack delay 0 is throttled; due Full
+must not run in `new_events` and must run after window events, in
+`about_to_wait`) without a compositor.

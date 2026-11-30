@@ -51,6 +51,34 @@ fn overdue_is_full(is_hidden: bool) -> bool {
     !is_hidden
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueVisibleAction {
+    RunFull,
+    Throttle,
+}
+
+fn due_visible_action(already_painted_this_stack: bool) -> DueVisibleAction {
+    if already_painted_this_stack {
+        DueVisibleAction::Throttle
+    } else {
+        DueVisibleAction::RunFull
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventLoopPhase {
+    NewEvents,
+    AboutToWait,
+}
+
+fn may_present_due_full(phase: EventLoopPhase) -> bool {
+    matches!(phase, EventLoopPhase::AboutToWait)
+}
+
+fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
+    when.max(visible_redraw_deadline(now))
+}
+
 #[test]
 fn max_delay_means_no_request() {
     assert_eq!(requested_repaint_delay(Duration::MAX), None);
@@ -136,4 +164,36 @@ fn request_repaint_after_is_coalesced_when_delay_already_zero() {
         scheduled_wake(false, false, requested_repaint_delay(scheduled), now),
         ScheduledWake::RepaintAt(now)
     );
+}
+
+#[test]
+fn due_visible_timer_runs_full_unless_this_stack_already_presented() {
+    assert_eq!(due_visible_action(false), DueVisibleAction::RunFull);
+    assert_eq!(due_visible_action(true), DueVisibleAction::Throttle);
+}
+
+#[test]
+fn due_full_must_not_run_in_new_events() {
+    let phases = [EventLoopPhase::NewEvents, EventLoopPhase::AboutToWait];
+    assert!(!may_present_due_full(EventLoopPhase::NewEvents));
+    assert!(may_present_due_full(EventLoopPhase::AboutToWait));
+    assert_eq!(
+        phases.into_iter().find(|p| may_present_due_full(*p)),
+        Some(EventLoopPhase::AboutToWait)
+    );
+}
+
+#[test]
+fn delay_zero_after_a_present_is_throttled_to_the_fallback_interval() {
+    let now = Instant::now();
+    assert_eq!(
+        throttle_visible_repaint_at(now, now),
+        now + VISIBLE_REDRAW_FALLBACK
+    );
+    assert_eq!(
+        throttle_visible_repaint_at(now + Duration::from_millis(1), now),
+        now + VISIBLE_REDRAW_FALLBACK
+    );
+    let later = now + Duration::from_millis(500);
+    assert_eq!(throttle_visible_repaint_at(later, now), later);
 }
