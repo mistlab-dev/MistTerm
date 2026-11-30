@@ -290,7 +290,7 @@ pub fn expand_command_template(
             "host" | "hostname" => Some(s.host.clone()),
             "user" | "username" => Some(s.username.clone()),
             "port" => Some(s.port.to_string()),
-            "session" | "session_name" | "name" => Some(s.name.clone()),
+            "session" | "session_name" => Some(s.name.clone()),
             _ => None,
         }
     }
@@ -1155,6 +1155,25 @@ mod tests {
         let t = "ssh <user>@<host> -p <port> restart <service>";
         let out = expand_command_template(t, Some(&s), &m);
         assert_eq!(out, "ssh ubuntu@10.0.0.1 -p 2222 restart nginx");
+        assert_eq!(
+            expand_command_template("echo hello-<session>", Some(&s), &HashMap::new()),
+            "echo hello-生产"
+        );
+        assert_eq!(
+            expand_command_template("echo hello-<session_name>", Some(&s), &HashMap::new()),
+            "echo hello-生产"
+        );
+        // `<name>` 是用户填写变量，不是会话名别名（#510 验收：要弹 Fill variables）。
+        assert_eq!(
+            expand_command_template("echo hello-<name>", Some(&s), &HashMap::new()),
+            "echo hello-<name>"
+        );
+        let mut named = HashMap::new();
+        named.insert("name".into(), "world".into());
+        assert_eq!(
+            expand_command_template("echo hello-<name>", Some(&s), &named),
+            "echo hello-world"
+        );
     }
 
     #[test]

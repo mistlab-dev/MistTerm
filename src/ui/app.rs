@@ -158,6 +158,36 @@ mod fragment_list_row_click_tests {
     }
 }
 
+#[cfg(test)]
+mod fragment_placeholder_tests {
+    use super::placeholders_needing_user;
+
+    #[test]
+    fn name_placeholder_needs_the_fill_variables_dialog() {
+        // #510 验收：`echo hello-<name>` 必须弹出填写窗，不得把 name 当成会话名自动替换。
+        let keys = placeholders_needing_user("echo hello-<name>");
+        assert_eq!(keys, vec!["name".to_string()]);
+    }
+
+    #[test]
+    fn session_and_session_name_still_auto_fill() {
+        assert!(placeholders_needing_user("echo <session>").is_empty());
+        assert!(placeholders_needing_user("echo <session_name>").is_empty());
+    }
+
+    #[test]
+    fn real_session_fields_still_auto_fill() {
+        assert!(placeholders_needing_user("ssh <user>@<host> -p <port>").is_empty());
+        assert!(placeholders_needing_user("ssh <username>@<hostname>").is_empty());
+    }
+
+    #[test]
+    fn custom_placeholders_still_need_user() {
+        let keys = placeholders_needing_user("ping <svc> as <name>");
+        assert_eq!(keys, vec!["svc".to_string(), "name".to_string()]);
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct MistTermUiPersist {
     sidebar_width: f32,
@@ -282,7 +312,6 @@ const SESSION_PLACEHOLDER_KEYS: &[&str] = &[
     "port",
     "session",
     "session_name",
-    "name",
 ];
 
 pub(crate) fn placeholders_needing_user(template: &str) -> Vec<String> {
@@ -9839,6 +9868,31 @@ impl MistTermApp {
     }
 }
 
+/// 请求一次真正的 Full 绘制，而不是只排队 egui 逻辑。
+///
+/// `ctx.request_repaint()` 只会发出 `UserEvent::RequestRepaint`。那条路径不能
+/// 单独依赖：合成器扣住 `RedrawRequested`（Wayland 在已发出 frame callback
+/// 时不会再派发重绘）后，若 UserEvent 被当成 outdated 丢掉，或
+/// `request_repaint_after(16ms)` 因 delay 已是 0 而被 egui 合并掉，事件循环会
+/// 落到 `ControlFlow::Wait` 一直睡到按键。`Window::request_redraw()` 本身也
+/// 不会给 eframe 武装 `WaitUntil`。
+///
+/// vendor/eframe 现在根据本轮 `repaint_delay` / `has_requested_repaint` 同步
+/// 返回 `EventResult::RepaintAt`，给可见窗口武装 16ms `WaitUntil`；到期仍未
+/// 收到 `RedrawRequested` 则直接走 Full。这里仍然：`request_repaint` 把
+/// delay 置零（这样 pass 结果一定带上立即重绘），native `request_redraw`，
+/// 以及 `RequestPaintWhileHidden`。`request_repaint_after(16ms)` 紧跟在
+/// `request_repaint()` 之后通常不会再发 UserEvent，真正的 16ms 定时器在 eframe。
+fn request_full_paint(ctx: &egui::Context, frame: &eframe::Frame) {
+    ctx.request_repaint();
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(window) = frame.winit_window() {
+        window.request_redraw();
+    }
+}
+
 impl eframe::App for MistTermApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let p = MistTermUiPersist {
@@ -9880,7 +9934,58 @@ impl eframe::App for MistTermApp {
     // S2（#207）补：把非绘制的状态/轮询驱动（无 UI 侧效应）拆进 logic；只把
     // 「绘制 + 输入驱动的 UI 动作 + 面板/弹窗」留在 ui，轮询调用点同步採到 logic，
     // 防一帧两跑。
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
+        crate::ssh::set_repaint_context(ctx);
+        // eframe 0.37 在错过 RedrawRequested（例如 Wayland 合成器迟迟不给
+        // frame callback）时，上游只会跑 App::logic。原先只在 show() 或非活动
+        // 窗格的 pump_ssh_only 里抽 SSH 队列，首屏提示符会停在通道里。
+        // 在每次 logic 滴答抽走所有窗格的队列，再 request_full_paint：vendor
+        // eframe 会为可见窗口武装 16ms WaitUntil，不依赖合成器再派发
+        // RedrawRequested，也不依赖按键。不把唤醒完全交给 8s 重绘看门狗。
+        let theme = self.theme_manager.current_theme().clone();
+        let mut ssh_dirty = false;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if pane.terminal.pump_ssh_messages(&theme) {
+                    ssh_dirty = true;
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        let awaiting_initial_prompt = self
+            .tabs
+            .iter()
+            .any(|tab| {
+                tab.panes
+                    .iter()
+                    .any(|pane| pane.terminal.wants_initial_prompt_repaint(now))
+            });
+        let (key_pressed, text_events, ime_commit) = ctx.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        if crate::diag_walkthrough::should_log_logic()
+            || key_pressed + text_events + ime_commit > 0
+            || ssh_dirty
+        {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "App::logic tick={} ui_ticks={} show_ticks={} ctx_set={} awaiting_initial_prompt={} ssh_dirty={} request_repaint_16ms={} keys_pressed={} text_events={} ime_commit={}",
+                crate::diag_walkthrough::logic_count(),
+                crate::diag_walkthrough::ui_count(),
+                crate::diag_walkthrough::show_count(),
+                crate::ssh::has_repaint_context(),
+                awaiting_initial_prompt,
+                ssh_dirty,
+                ssh_dirty || awaiting_initial_prompt,
+                key_pressed,
+                text_events,
+                ime_commit,
+            );
+        }
+        if ssh_dirty || awaiting_initial_prompt {
+            request_full_paint(ctx, frame);
+        }
         // 监控：`exec` 由 shell 泵串行执行，在此处轮询结果并驱动自动刷新。
         // 掳出 ui（#207）：无论面板是否可见、无论是否重绘，每帧恰好跑一次。
         self.monitor_panel.update(ctx, self.show_monitor_panel);
@@ -9892,6 +9997,23 @@ impl eframe::App for MistTermApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        crate::ssh::set_repaint_context(ctx);
+        let (key_pressed, text_events, ime_commit) = ctx.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        if crate::diag_walkthrough::should_log_ui() || key_pressed + text_events + ime_commit > 0 {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "App::ui tick={} logic_ticks={} show_ticks={} ctx_set={} keys_pressed={} text_events={} ime_commit={}",
+                crate::diag_walkthrough::ui_count(),
+                crate::diag_walkthrough::logic_count(),
+                crate::diag_walkthrough::show_count(),
+                crate::ssh::has_repaint_context(),
+                key_pressed,
+                text_events,
+                ime_commit,
+            );
+        }
         // macOS Option-as-Alt（#207）：首帧拿到 winit 窗口后补设一次（once 标记防重复）。
         #[cfg(target_os = "macos")]
         self.apply_macos_option_as_alt_once(frame);

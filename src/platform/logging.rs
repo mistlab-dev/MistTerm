@@ -53,7 +53,7 @@ pub fn init_runtime_logging() {
     let switch_file = home.as_ref().map(|h| h.join("mist-debug-log")).filter(|p| p.exists());
     if switch_file.is_some() {
         if std::env::var("RUST_LOG").is_err() {
-            std::env::set_var("RUST_LOG", "info,repaint_lag=debug");
+            std::env::set_var("RUST_LOG", "info,repaint_lag=debug,mist_diag=info");
         }
         if std::env::var("MIST_LOG_FILE").is_err() {
             if let Some(h) = &home {

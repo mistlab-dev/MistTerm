@@ -21,7 +21,15 @@ static OLDEST_PENDING_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub fn set_repaint_context(ctx: &egui::Context) {
     if REPAINT_CTX.get().is_none() {
         let _ = REPAINT_CTX.set(ctx.clone());
+        log::info!(
+            target: crate::diag_walkthrough::TARGET,
+            "set_repaint_context: first set (SSH pump can request_repaint now)"
+        );
     }
+}
+
+pub fn has_repaint_context() -> bool {
+    REPAINT_CTX.get().is_some()
 }
 
 pub fn probe_now_us() -> u64 {
@@ -43,11 +51,21 @@ fn notify_ui(session_id: SshSessionId, kind: &str, bytes: usize) {
         let _ = OLDEST_PENDING_US.compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
     }
     log::debug!(target: "repaint_lag", "ssh {} queued session={} bytes={} t_us={}", kind, session_id, bytes, now);
-    if let Some(ctx) = REPAINT_CTX.get() {
+    let ctx_set = REPAINT_CTX.get().is_some();
+    let request_repaint = if let Some(ctx) = REPAINT_CTX.get() {
         ctx.request_repaint();
         log::trace!(target: "repaint_lag", "repaint requested session={}", session_id);
+        true
     } else {
         log::debug!(target: "repaint_lag", "repaint ctx not set yet session={}", session_id);
+        false
+    };
+    // Small / non-output events always; large mid-transfer chunks are rate-limited.
+    if kind != "output" || bytes <= 64 || crate::diag_walkthrough::should_log_ssh_output() {
+        log::info!(
+            target: crate::diag_walkthrough::TARGET,
+            "ssh pump notify session={session_id} kind={kind} bytes={bytes} request_repaint={request_repaint} ctx_set={ctx_set}"
+        );
     }
 }
 use std::time::{Duration, Instant};
@@ -502,6 +520,21 @@ impl SshManager {
                             data: read_buffer[..n].to_vec(),
                         });
                         notify_ui(session_id, "output", n);
+                        if n <= 64 || crate::diag_walkthrough::should_log_ssh_output() {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "ssh pump received session={} via_bypass=false {}",
+                                session_id,
+                                crate::diag_walkthrough::bytes_brief(&read_buffer[..n])
+                            );
+                        }
+                    } else if n <= 64 || crate::diag_walkthrough::should_log_ssh_output() {
+                        log::info!(
+                            target: crate::diag_walkthrough::TARGET,
+                            "ssh pump received session={} via_bypass=true (UI mpsc skipped) {}",
+                            session_id,
+                            crate::diag_walkthrough::bytes_brief(&read_buffer[..n])
+                        );
                     }
                 }
                 Err(e) if Self::is_retryable_read_error(&e) => {
