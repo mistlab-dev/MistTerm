@@ -9913,15 +9913,35 @@ impl eframe::App for MistTermApp {
         // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
         crate::ssh::set_repaint_context(ctx);
         let now = std::time::Instant::now();
-        if self
+        let awaiting_initial_prompt = self
             .tabs
             .iter()
             .any(|tab| {
                 tab.panes
                     .iter()
                     .any(|pane| pane.terminal.wants_initial_prompt_repaint(now))
-            })
+            });
+        let (key_pressed, text_events, ime_commit) = ctx.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        if crate::diag_walkthrough::should_log_logic()
+            || key_pressed + text_events + ime_commit > 0
         {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "App::logic tick={} ui_ticks={} show_ticks={} ctx_set={} awaiting_initial_prompt={} request_repaint_16ms={} keys_pressed={} text_events={} ime_commit={}",
+                crate::diag_walkthrough::logic_count(),
+                crate::diag_walkthrough::ui_count(),
+                crate::diag_walkthrough::show_count(),
+                crate::ssh::has_repaint_context(),
+                awaiting_initial_prompt,
+                awaiting_initial_prompt,
+                key_pressed,
+                text_events,
+                ime_commit,
+            );
+        }
+        if awaiting_initial_prompt {
             ctx.request_repaint();
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -9937,6 +9957,22 @@ impl eframe::App for MistTermApp {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         crate::ssh::set_repaint_context(ctx);
+        let (key_pressed, text_events, ime_commit) = ctx.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        if crate::diag_walkthrough::should_log_ui() || key_pressed + text_events + ime_commit > 0 {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "App::ui tick={} logic_ticks={} show_ticks={} ctx_set={} keys_pressed={} text_events={} ime_commit={}",
+                crate::diag_walkthrough::ui_count(),
+                crate::diag_walkthrough::logic_count(),
+                crate::diag_walkthrough::show_count(),
+                crate::ssh::has_repaint_context(),
+                key_pressed,
+                text_events,
+                ime_commit,
+            );
+        }
         // macOS Option-as-Alt（#207）：首帧拿到 winit 窗口后补设一次（once 标记防重复）。
         #[cfg(target_os = "macos")]
         self.apply_macos_option_as_alt_once(frame);

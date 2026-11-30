@@ -495,6 +495,8 @@ pub struct LrzszTransfer {
     upload_pty_pull_bytes: Arc<AtomicU64>,
     /// `true` 时 PTY 入队已由 shell 泵同步写入 `upload_pty_rx`，UI 侧 `feed_send_pty_output` 须跳过以免重复。
     upload_feed_via_shell_pump: Arc<AtomicBool>,
+    /// Monotonic sz/receive session counter for walkthrough diagnostics (first vs second sz).
+    rx_session_seq: Arc<AtomicU64>,
 }
 
 impl LrzszTransfer {
@@ -528,7 +530,21 @@ impl LrzszTransfer {
             upload_pty_feed_bytes: Arc::new(AtomicU64::new(0)),
             upload_pty_pull_bytes: Arc::new(AtomicU64::new(0)),
             upload_feed_via_shell_pump: Arc::new(AtomicBool::new(false)),
+            rx_session_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn bump_rx_session_seq(&self) -> u64 {
+        let n = self.rx_session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        log::info!(
+            target: crate::diag_walkthrough::TARGET,
+            "sz#{n} receive started"
+        );
+        n
+    }
+
+    fn rx_seq(&self) -> u64 {
+        self.rx_session_seq.load(Ordering::Relaxed)
     }
 
     fn upload_pty_bypass_arc(&self) -> Arc<UploadPtyBypass> {
@@ -678,6 +694,7 @@ impl LrzszTransfer {
         }
 
         self.is_active.store(true, Ordering::Relaxed);
+        self.bump_rx_session_seq();
         self.received_bytes.store(0, Ordering::Relaxed);
         self.total_bytes.store(0, Ordering::Relaxed);
         *self.channel.lock().unwrap() = Some(channel);
@@ -696,6 +713,7 @@ impl LrzszTransfer {
         }
 
         self.is_active.store(true, Ordering::Relaxed);
+        self.bump_rx_session_seq();
         self.received_bytes.store(0, Ordering::Relaxed);
         self.total_bytes.store(0, Ordering::Relaxed);
         *self.channel.lock().unwrap() = Some(channel);
@@ -722,6 +740,7 @@ impl LrzszTransfer {
         }
 
         self.is_active.store(true, Ordering::Relaxed);
+        self.bump_rx_session_seq();
         self.received_bytes.store(0, Ordering::Relaxed);
         self.total_bytes.store(0, Ordering::Relaxed);
         *self.channel.lock().unwrap() = None;
@@ -853,6 +872,16 @@ impl LrzszTransfer {
                     if session.ended_at.is_none() {
                         session.ended_at = Some(Instant::now());
                     }
+                    log::info!(
+                        target: crate::diag_walkthrough::TARGET,
+                        "sz#{} SessionComplete residue_window_open ms={} leftover_incoming={} hold_len={} residue_len={} (no timer auto-flush; next PTY chunk will classify; window closes after {}ms or end_rx_tail)",
+                        self.rx_seq(),
+                        RX_TAIL_WINDOW.as_millis(),
+                        crate::diag_walkthrough::bytes_brief(&session.incoming),
+                        session.uncertain_hold.len(),
+                        session.residue.len(),
+                        RX_TAIL_WINDOW.as_millis(),
+                    );
                     let _ = self.tx.send(TransferEvent::TransferComplete);
                     return Ok(true);
                 }
@@ -962,6 +991,26 @@ impl LrzszTransfer {
     /// 避免把新一轮 ZRINIT/ZRQINIT 当成上一轮收尾吃掉。
     pub fn end_rx_tail(&self) {
         if let Ok(mut g) = self.recv_side.lock() {
+            if let Some(RecvSide::Active(session)) = g.as_ref() {
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "sz#{} end_rx_tail window_close hold_dropped={} incoming_dropped={} residue_dropped={} ended_ago_ms={} (dropped, not flushed to VTE)",
+                    self.rx_seq(),
+                    session.uncertain_hold.len(),
+                    session.incoming.len(),
+                    session.residue.len(),
+                    session
+                        .ended_at
+                        .map(|t| t.elapsed().as_millis())
+                        .unwrap_or(0),
+                );
+            } else if g.is_some() {
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "sz#{} end_rx_tail window_close (recv_side was Passive or empty session)",
+                    self.rx_seq()
+                );
+            }
             *g = None;
         }
     }
@@ -980,6 +1029,12 @@ impl LrzszTransfer {
             Err(_) => return ReceiveFeed::Passthrough { data: data.to_vec() },
         };
         let Some(side) = g.as_mut() else {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "sz#{} feed_receive recv_side=none (window already closed or never opened); passthrough {}",
+                self.rx_seq(),
+                crate::diag_walkthrough::bytes_brief(data)
+            );
             return ReceiveFeed::Passthrough { data: data.to_vec() };
         };
 
@@ -991,16 +1046,47 @@ impl LrzszTransfer {
                 // `session.incoming`（可能正是 `**B08…` / `00` 与随后的提示符）。
                 // 首次进入残尾分支时把它并进来一起判定，避免提示符被吞掉。
                 let mut combined = std::mem::take(&mut session.incoming);
+                let incoming_len = combined.len();
                 combined.extend_from_slice(data);
+                let ended_ago_ms = session
+                    .ended_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0);
                 let within_window = session
                     .ended_at
                     .is_some_and(|t| t.elapsed() <= RX_TAIL_WINDOW);
                 // ZRINIT/ZRQINIT 以 `**` 开头，分类器会当成上一轮协议残尾 Commit。
                 // 必须在分类前识别新会话，否则用户接着 rz 时握手包会被吃掉。
                 let skip = leftover_ascii_zero_prefix(&combined);
+                let hold_before = session.uncertain_hold.len();
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "sz#{} residue chunk within_window={} ended_ago_ms={} incoming_merged={} data={} hold_before={}",
+                    self.rx_seq(),
+                    within_window,
+                    ended_ago_ms,
+                    crate::diag_walkthrough::bytes_brief(&combined),
+                    crate::diag_walkthrough::bytes_brief(data),
+                    hold_before,
+                );
+                if !within_window {
+                    log::info!(
+                        target: crate::diag_walkthrough::TARGET,
+                        "sz#{} residue window already expired before this chunk (no timer flushed hold/incoming; classify now)",
+                        self.rx_seq()
+                    );
+                }
                 if is_new_zmodem_session_start(&combined)
                     || is_new_zmodem_session_start(&combined[skip..])
                 {
+                    log::info!(
+                        target: crate::diag_walkthrough::TARGET,
+                        "sz#{} classify skipped (new ZMODEM session start) hold_dropped={} incoming_was={} skip_00_prefix={} window_close=true",
+                        self.rx_seq(),
+                        hold_before,
+                        incoming_len,
+                        skip,
+                    );
                     session.uncertain_hold.clear();
                     tail_result = Some((ReceiveFeed::Passthrough { data: combined }, true));
                 } else {
@@ -1013,6 +1099,7 @@ impl LrzszTransfer {
                     within_window,
                 ) {
                     ResiduePrefix::Commit(eaten) => {
+                        let hold_dropped = session.uncertain_hold.len();
                         session.residue.extend_from_slice(&combined[..eaten]);
                         session.uncertain_hold.clear();
                         log::debug!(
@@ -1021,27 +1108,63 @@ impl LrzszTransfer {
                             session.residue.len()
                         );
                         let rest = combined[eaten..].to_vec();
-                        if rest.is_empty() {
+                        let (feed, clear) = if rest.is_empty() {
                             // 纯残尾分片：继续保持窗口，等下一个可能迟到的分片。
                             (ReceiveFeed::Consumed, false)
                         } else if prompt_fragment_pos(&rest).is_some() {
                             // 提示符已恢复：残尾窗口到此刻结束，成功接收保持完成状态。
-                            (ReceiveFeed::Stripped { rest }, true)
+                            (ReceiveFeed::Stripped { rest: rest.clone() }, true)
                         } else {
-                            (ReceiveFeed::Stripped { rest }, false)
-                        }
+                            (ReceiveFeed::Stripped { rest: rest.clone() }, false)
+                        };
+                        log::info!(
+                            target: crate::diag_walkthrough::TARGET,
+                            "sz#{} classify=Commit eaten={} rest={} hold_dropped={} window_close={} feed={}",
+                            self.rx_seq(),
+                            eaten,
+                            crate::diag_walkthrough::bytes_brief(&rest),
+                            hold_dropped,
+                            clear,
+                            match &feed {
+                                ReceiveFeed::Consumed => "Consumed",
+                                ReceiveFeed::Stripped { .. } => "Stripped",
+                                ReceiveFeed::Passthrough { .. } => "Passthrough",
+                            },
+                        );
+                        (feed, clear)
                     }
                     ResiduePrefix::HoldZeros(n) => {
                         session.uncertain_hold.extend_from_slice(&combined[..n]);
+                        log::info!(
+                            target: crate::diag_walkthrough::TARGET,
+                            "sz#{} classify=HoldZeros eaten={} hold_after={} prefix={} (uncertain_hold enter/append; not fed to VTE; window stays open)",
+                            self.rx_seq(),
+                            n,
+                            session.uncertain_hold.len(),
+                            crate::diag_walkthrough::prefix_hex(&combined[..n], 16),
+                        );
                         // 残尾窗口内单独到达的 `00` 先按住：既不进 VTE，也不算已确认残尾。
                         (ReceiveFeed::Consumed, false)
                     }
                     ResiduePrefix::None => {
                         if within_window && is_line_fill_only(&combined) {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "sz#{} classify=None line_fill_only within_window=true hold_kept={} passthrough_fill={} (window stays open; hold not flushed)",
+                                self.rx_seq(),
+                                session.uncertain_hold.len(),
+                                crate::diag_walkthrough::bytes_brief(&combined),
+                            );
                             // 残尾窗口内单独到达的 CR/LF/空白：可以给 VTE 换行，
                             // 但不得结束窗口，也不得把已按住的 `00` 放行。
                             (ReceiveFeed::Passthrough { data: combined }, false)
                         } else if is_new_zmodem_session_start(&combined) {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "sz#{} classify=None new_zmodem_session hold_dropped={} window_close=true",
+                                self.rx_seq(),
+                                session.uncertain_hold.len(),
+                            );
                             // 远端又开了一轮 ZMODEM（典型：用户接着执行 rz）。
                             // 不得把 ZRINIT/ZRQINIT 当成上一轮 sz 的收尾吃掉。
                             session.uncertain_hold.clear();
@@ -1049,6 +1172,11 @@ impl LrzszTransfer {
                         } else {
                             let restore = rest_has_shell_restore_evidence(&combined);
                             let had_held = !session.uncertain_hold.is_empty();
+                            let held_len = session.uncertain_hold.len();
+                            let held_prefix = crate::diag_walkthrough::prefix_hex(
+                                &session.uncertain_hold,
+                                16,
+                            );
                             let mut out = std::mem::take(&mut session.uncertain_hold);
                             if restore {
                                 // 下一分片是 ESC 序列 / 提示符：先前按住的 `00` 是残尾，丢弃。
@@ -1058,6 +1186,26 @@ impl LrzszTransfer {
                             out.extend_from_slice(&combined);
                             // 普通输出已开始（或提示符已恢复）：停止再扫残尾。
                             let clear = !restore || prompt_fragment_pos(&combined).is_some();
+                            let dest = if had_held && restore {
+                                "drop"
+                            } else if had_held {
+                                "flush_to_vte"
+                            } else {
+                                "no_hold"
+                            };
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "sz#{} classify=None restore={} had_held={} hold_len={} hold_prefix={} dest={} window_expired={} window_close={} out={}",
+                                self.rx_seq(),
+                                restore,
+                                had_held,
+                                held_len,
+                                held_prefix,
+                                dest,
+                                !within_window,
+                                clear,
+                                crate::diag_walkthrough::bytes_brief(&out),
+                            );
                             if had_held && restore {
                                 (ReceiveFeed::Stripped { rest: out }, clear)
                             } else {
@@ -1071,6 +1219,11 @@ impl LrzszTransfer {
         }
         if let Some((feed, clear)) = tail_result {
             if clear {
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "sz#{} residue window_close (recv_side cleared after classify)",
+                    self.rx_seq()
+                );
                 *g = None;
             }
             return feed;

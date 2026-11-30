@@ -10,6 +10,7 @@ pub mod i18n;
 pub mod local_shell;
 pub mod platform;
 pub mod ssh;
+pub mod diag_walkthrough;
 pub mod terminal;
 pub mod ui;
 pub mod security;

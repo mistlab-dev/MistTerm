@@ -1694,6 +1694,25 @@ impl TerminalView {
             self.scroll_to_bottom_on_user_input();
         }
         let __t1 = std::time::Instant::now();
+        if self
+            .connected_at
+            .is_some_and(|t| t.elapsed().as_secs() < 15)
+            || (self.connected && !self.initial_prompt_painted)
+        {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "send_pty_input len={} byte_class={} since_connect_ms={} initial_prompt_painted={} focused={} has_pty_writer={} local={}",
+                data.len(),
+                crate::diag_walkthrough::input_byte_class(data),
+                self.connected_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0),
+                self.initial_prompt_painted,
+                self.terminal_focused,
+                self.has_pty_writer(),
+                self.is_local_shell(),
+            );
+        }
         if self.is_local_shell() {
             let __res = self
                 .local_handle
@@ -2500,6 +2519,44 @@ impl TerminalView {
         self.ui_lang_last = crate::i18n::language(ui.ctx());
         // 先处理网络与键盘，再绘制，避免输入/输出滞后一帧
         crate::ssh::set_repaint_context(ui.ctx());
+        let (key_pressed, text_events, ime_commit) = ui.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        let pending_keys = key_pressed + text_events + ime_commit;
+        if crate::diag_walkthrough::should_log_show() || pending_keys > 0 {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "TerminalView::show tick={} logic={} ui={} connected={} focused={} capture_pty_keyboard={} has_pty_writer={} ctx_set={} awaiting_prompt={} initial_prompt_painted={} since_connect_ms={} keys_pressed={} text_events={} ime_commit={} has_rx_tail={} lrzsz_active={}",
+                crate::diag_walkthrough::show_count(),
+                crate::diag_walkthrough::logic_count(),
+                crate::diag_walkthrough::ui_count(),
+                self.connected,
+                self.terminal_focused,
+                capture_pty_keyboard,
+                self.has_pty_writer(),
+                crate::ssh::has_repaint_context(),
+                self.wants_initial_prompt_repaint(std::time::Instant::now()),
+                self.initial_prompt_painted,
+                self.connected_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0),
+                key_pressed,
+                text_events,
+                ime_commit,
+                self.lrzsz.has_rx_tail_pending(),
+                self.lrzsz.is_active(),
+            );
+        }
+        if pending_keys > 0 && !capture_pty_keyboard {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "TerminalView::show: key/text events present but capture_pty_keyboard=false; not passed to capture_inline_input / PTY keys_pressed={} text_events={} ime_commit={} focused={}",
+                key_pressed,
+                text_events,
+                ime_commit,
+                self.terminal_focused,
+            );
+        }
         let terminal_dirty = self.process_ssh_messages(theme);
         if self.shows_persistent_disconnect_banner() {
             // 横幅在本帧 show() 之前已排过版，再要一帧才能画出来。
@@ -2859,12 +2916,34 @@ impl TerminalView {
                         let contrasts =
                             galley_contrasts_background(&painted_galley, shell.terminal_bg);
                         if has_printable && has_glyphs && contrasts {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "first visible paint since_connect_ms={} has_printable={} has_glyphs={} contrasts={}",
+                                self.connected_at
+                                    .map(|t| t.elapsed().as_millis())
+                                    .unwrap_or(0),
+                                has_printable,
+                                has_glyphs,
+                                contrasts,
+                            );
                             self.initial_prompt_painted = true;
                         } else {
                             if let Some(c) = self.visual_layout_cache.as_mut() {
                                 c.galley = None;
                             }
                             if self.wants_initial_prompt_repaint(Instant::now()) {
+                                if crate::diag_walkthrough::should_log_show() {
+                                    log::info!(
+                                        target: crate::diag_walkthrough::TARGET,
+                                        "show: awaiting first visible paint since_connect_ms={} has_printable={} has_glyphs={} contrasts={} (request_repaint 16ms)",
+                                        self.connected_at
+                                            .map(|t| t.elapsed().as_millis())
+                                            .unwrap_or(0),
+                                        has_printable,
+                                        has_glyphs,
+                                        contrasts,
+                                    );
+                                }
                                 ui.ctx().request_repaint();
                                 ui.ctx().request_repaint_after(Duration::from_millis(16));
                             }
@@ -3727,6 +3806,18 @@ impl TerminalView {
 
     /// 非活动标签仅消费 SSH 接收队列；若有新内容写入 VTE 则返回 `true`(用于低频重绘)。
     pub fn pump_ssh_only(&mut self, theme: &Theme) -> bool {
+        if crate::diag_walkthrough::should_log_show() {
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "pump_ssh_only (inactive pane) connected={} since_connect_ms={} initial_prompt_painted={} has_rx_tail={}",
+                self.connected,
+                self.connected_at
+                    .map(|t| t.elapsed().as_millis())
+                    .unwrap_or(0),
+                self.initial_prompt_painted,
+                self.lrzsz.has_rx_tail_pending(),
+            );
+        }
         self.process_ssh_messages(theme)
     }
 
@@ -3841,6 +3932,32 @@ impl TerminalView {
                         self.repaint_probe_received_us = Some(t);
                     }
                 }
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "process_ssh_messages drain msgs={} output_bytes={} more_pending={} connected={} since_connect_ms={} initial_prompt_painted={} has_rx_tail={} lrzsz_active={}",
+                    batch.len(),
+                    bytes,
+                    more_pending,
+                    self.connected,
+                    self.connected_at
+                        .map(|t| t.elapsed().as_millis())
+                        .unwrap_or(0),
+                    self.initial_prompt_painted,
+                    self.lrzsz.has_rx_tail_pending(),
+                    self.lrzsz.is_active(),
+                );
+            } else if crate::diag_walkthrough::should_log_show()
+                && self.connected
+                && !self.initial_prompt_painted
+            {
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "process_ssh_messages empty drain (no queued SSH msgs this frame) since_connect_ms={} has_rx_tail={}",
+                    self.connected_at
+                        .map(|t| t.elapsed().as_millis())
+                        .unwrap_or(0),
+                    self.lrzsz.has_rx_tail_pending(),
+                );
             }
             // #410：空闲帧也要 tick——提示符先到、探测后到且后续无输出时，
             // 不能等下一段输出才注入；超时时把暂存的候选残余冲进 VTE（可见）。
@@ -3900,12 +4017,32 @@ impl TerminalView {
                             }
                             if self.lrzsz.is_active() || self.lrzsz.has_rx_tail_pending() {
                                 match self.lrzsz.feed_receive(&data) {
-                                    crate::ssh::ReceiveFeed::Consumed => continue,
+                                    crate::ssh::ReceiveFeed::Consumed => {
+                                        log::info!(
+                                            target: crate::diag_walkthrough::TARGET,
+                                            "process_ssh_messages feed_receive=Consumed (not fed to VTE) orig={}",
+                                            crate::diag_walkthrough::bytes_brief(&data),
+                                        );
+                                        continue
+                                    }
                                     crate::ssh::ReceiveFeed::Stripped { rest } => {
                                         // #458：协议残尾已剥离，剩下的提示符照常显示。
+                                        log::info!(
+                                            target: crate::diag_walkthrough::TARGET,
+                                            "process_ssh_messages feed_receive=Stripped orig={} rest={} (will feed rest to VTE)",
+                                            crate::diag_walkthrough::bytes_brief(&data),
+                                            crate::diag_walkthrough::bytes_brief(&rest),
+                                        );
                                         rx_stripped_display = Some(rest);
                                     }
-                                    crate::ssh::ReceiveFeed::Passthrough { .. } => {}
+                                    crate::ssh::ReceiveFeed::Passthrough { data: returned } => {
+                                        log::info!(
+                                            target: crate::diag_walkthrough::TARGET,
+                                            "process_ssh_messages feed_receive=Passthrough orig={} returned={} (UI continues with ORIGINAL data, not the returned buffer)",
+                                            crate::diag_walkthrough::bytes_brief(&data),
+                                            crate::diag_walkthrough::bytes_brief(&returned),
+                                        );
+                                    }
                                 }
                             } else if zrqinit_in_data
                                 && !is_rz_upload_handshake
@@ -4039,6 +4176,7 @@ impl TerminalView {
                             continue;
                         }
 
+                        let vte_from_stripped = rx_stripped_display.is_some();
                         let (mut display_data, audit_events) = match rx_stripped_display {
                             // #458：接收收尾残尾已剥离，只把提示符交给显示路径。
                             Some(rest) => (rest, Vec::new()),
@@ -4057,6 +4195,11 @@ impl TerminalView {
                                 if Self::contains_shell_prompt_fragment(&raw_text) {
                                     self.rz_control_mode_until = None;
                                 } else {
+                                    log::info!(
+                                        target: crate::diag_walkthrough::TARGET,
+                                        "VTE feed skipped (rz_control_mode swallow) {}",
+                                        crate::diag_walkthrough::bytes_brief(&display_data),
+                                    );
                                     continue;
                                 }
                             } else {
@@ -4075,11 +4218,30 @@ impl TerminalView {
                             };
                         }
                         if !display_data.is_empty() {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "VTE feed {} stripped={} since_connect_ms={} initial_prompt_painted={} has_rx_tail={}",
+                                crate::diag_walkthrough::bytes_brief(&display_data),
+                                vte_from_stripped,
+                                self.connected_at
+                                    .map(|t| t.elapsed().as_millis())
+                                    .unwrap_or(0),
+                                self.initial_prompt_painted,
+                                self.lrzsz.has_rx_tail_pending(),
+                            );
                             self.pending_log_output.push(display_data.clone());
                             self.observe_interactive_output(&display_data);
                             self.dispatch_output_to_modules(&display_data);
                             self.terminal.feed(&display_data);
                             vte_dirty = true;
+                        } else if vte_from_stripped {
+                            log::info!(
+                                target: crate::diag_walkthrough::TARGET,
+                                "VTE feed skipped (empty after residue-strip/echo) since_connect_ms={}",
+                                self.connected_at
+                                    .map(|t| t.elapsed().as_millis())
+                                    .unwrap_or(0),
+                            );
                         }
                         // feed 之后再判提示符 / integration，同帧即可事件驱动发起 OOB / startup cd。
                         self.poll_shell_hook_probe();
@@ -4096,6 +4258,10 @@ impl TerminalView {
                         self.connecting_fido2 = false;
                         self.connected_at = Some(Instant::now());
                         self.initial_prompt_painted = false;
+                        log::info!(
+                            target: crate::diag_walkthrough::TARGET,
+                            "SSH Connected; connected_at set; subsequent Output is drained only when process_ssh_messages / show / pump_ssh_only runs"
+                        );
                         self.terminal_wants_keyboard = true;
                         self.terminal_focused = true;
                         self.pending_focus_terminal = true;
@@ -4637,25 +4803,74 @@ impl TerminalView {
 
     /// 将键盘事件直接写入 PTY，由远端 shell 回显，避免「本地预览 + 回显」叠字(如 lsls)
     fn capture_inline_input(&mut self, ui: &egui::Ui) {
-        if self.resend_offline_input_dialog_open {
-            return;
-        }
-        if self.buffer_input_while_disconnected && !self.connected {
-            if self.terminal_focused {
-                self.capture_inline_input_disconnected(ui);
+        let (key_pressed, text_events, ime_commit) = ui.input(|i| {
+            crate::diag_walkthrough::key_event_counts(&i.events)
+        });
+        let pending = key_pressed + text_events + ime_commit;
+        let since_ms = self
+            .connected_at
+            .map(|t| t.elapsed().as_millis())
+            .unwrap_or(0);
+        if pending > 0 {
+            let eat = |reason: &str| {
+                log::info!(
+                    target: crate::diag_walkthrough::TARGET,
+                    "capture_inline_input: events not sent to PTY reason={reason} keys_pressed={key_pressed} text_events={text_events} ime_commit={ime_commit} connected={} focused={} has_pty_writer={} since_connect_ms={since_ms} initial_prompt_painted={}",
+                    self.connected,
+                    self.terminal_focused,
+                    self.has_pty_writer(),
+                    self.initial_prompt_painted,
+                );
+            };
+            if self.resend_offline_input_dialog_open {
+                eat("resend_offline_dialog_open");
+                return;
             }
-            return;
-        }
-        if !self.connected {
-            return;
-        }
-        if !self.has_pty_writer() {
-            return;
-        }
-        // 须用 terminal_focused(含 capture_pty_keyboard)，勿仅看 wants：
-        // AI 输入聚焦时 wants 可能仍为 true，否则 ,. 等 Text 会被写进 PTY 且干扰输入框。
-        if !self.terminal_focused {
-            return;
+            if self.buffer_input_while_disconnected && !self.connected {
+                eat("buffering_while_disconnected");
+                if self.terminal_focused {
+                    self.capture_inline_input_disconnected(ui);
+                }
+                return;
+            }
+            if !self.connected {
+                eat("not_connected");
+                return;
+            }
+            if !self.has_pty_writer() {
+                eat("no_pty_writer");
+                return;
+            }
+            if !self.terminal_focused {
+                eat("not_focused");
+                return;
+            }
+            log::info!(
+                target: crate::diag_walkthrough::TARGET,
+                "capture_inline_input: will process events (attempt PTY send) keys_pressed={key_pressed} text_events={text_events} ime_commit={ime_commit} since_connect_ms={since_ms} initial_prompt_painted={}",
+                self.initial_prompt_painted,
+            );
+        } else {
+            if self.resend_offline_input_dialog_open {
+                return;
+            }
+            if self.buffer_input_while_disconnected && !self.connected {
+                if self.terminal_focused {
+                    self.capture_inline_input_disconnected(ui);
+                }
+                return;
+            }
+            if !self.connected {
+                return;
+            }
+            if !self.has_pty_writer() {
+                return;
+            }
+            // 须用 terminal_focused(含 capture_pty_keyboard)，勿仅看 wants：
+            // AI 输入聚焦时 wants 可能仍为 true，否则 ,. 等 Text 会被写进 PTY 且干扰输入框。
+            if !self.terminal_focused {
+                return;
+            }
         }
 
         let mut pending_paste: Option<String> = None;
