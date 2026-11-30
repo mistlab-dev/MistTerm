@@ -2769,7 +2769,7 @@ impl TerminalView {
                     self.repaint_probe_cache_hit = false;
                     let (layout_job, cell_bgs, display_owned) =
                         if let Some(ref c) = self.visual_layout_cache {
-                            if c.matches(
+                            if self.should_reuse_visual_layout_cache(c.matches(
                                 cache_key.0,
                                 cache_key.1,
                                 cache_key.2,
@@ -2780,7 +2780,7 @@ impl TerminalView {
                                 cache_key.7,
                                 cache_key.8,
                                 cache_key.9,
-                            ) {
+                            )) {
                                 self.repaint_probe_cache_hit = true;
                                 (
                                     c.layout_job.clone(),
@@ -2856,7 +2856,7 @@ impl TerminalView {
 
                     let painted_galley = {
                         let reuse = self.visual_layout_cache.as_ref().and_then(|c| {
-                            if c.matches(
+                            if self.should_reuse_visual_layout_cache(c.matches(
                                 cache_key.0,
                                 cache_key.1,
                                 cache_key.2,
@@ -2867,7 +2867,7 @@ impl TerminalView {
                                 cache_key.7,
                                 cache_key.8,
                                 cache_key.9,
-                            ) {
+                            )) {
                                 c.galley.clone()
                             } else {
                                 None
@@ -6714,6 +6714,28 @@ impl TerminalView {
         self.agent_audit_banner_dismissed = true;
     }
 
+    /// 首屏提示符还没真正画出来时，不得复用 `visual_layout_cache`。
+    ///
+    /// 产品复测（#522 `b67447ae`，DISPLAY=:15，评论 7280493323）：后来一次
+    /// Full 已把侧栏里另一条会话的「已连接 N 分钟」从 2 分钟改到 3 分钟
+    /// （`format_online_duration` 只在整分边界变文案），同一趟 `App::ui` 会
+    /// 调用可见标签的 `TerminalView::show()`，但终端区直到 Enter 仍是均匀
+    /// 深色（绿色像素为 0）。Enter 之后只出现早已进 VTE 的那一行提示符，
+    /// 没有键入的 `x`，也没有第二行新提示符——说明那次（以及之后多次
+    /// 5s 自愈）Full 的 `show()` 仍在画一份空/不可见表格。
+    ///
+    /// 点击路径已经注明：cache key 有时不变，空 galley 一旦进缓存就会整屏
+    /// 深色，直到强制失效。`mark_ssh_visual_dirty` 只能清掉「pump 当时」
+    /// 的缓存；若随后一次 show() 又按当前 key 写回空排版，之后的 Full 会
+    /// 一直复用。首屏未画出之前每帧从 VTE 重排，不把「侧栏已更新」当成
+    /// 字已经画出来。
+    fn should_reuse_visual_layout_cache(&self, keys_match: bool) -> bool {
+        if self.connected && !self.initial_prompt_painted {
+            return false;
+        }
+        keys_match
+    }
+
     /// 主题切换后丢弃字形布局缓存，避免残影 / 错色 / 乱码。
     pub fn invalidate_visual_layout_cache(&mut self) {
         self.visual_layout_cache = None;
@@ -9029,5 +9051,51 @@ mod ssh_drain_without_show_tests {
             !view.initial_prompt_painted,
             "painted flag remains false until a Full show() emits glyphs"
         );
+    }
+
+    #[test]
+    fn awaiting_initial_prompt_does_not_reuse_visual_layout_cache_even_when_keys_match() {
+        // 产品 41023：侧栏时长已在某次 Full 里更新，说明 show() 已跑过；
+        // 若这次 show() 又按当前 vt_gen/content_epoch 写回一份空排版，
+        // 仅靠 mark_ssh_visual_dirty 挡不住后续 Full 复用。未画出之前
+        // 必须每帧从 VTE 重排。
+        let (mut view, tx) = view_with_queued_ssh();
+        let theme = Theme::dark();
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"mist410@qa:~$ ".to_vec(),
+        })
+        .unwrap();
+        assert!(view.pump_ssh_messages(&theme));
+        assert!(view.terminal.cursor_line_text().contains("mist410@qa"));
+        // 模拟「提示符已进 VTE、key 已与当前内容对齐」的空缓存写回。
+        view.seed_stale_empty_visual_layout_cache();
+        assert!(view.has_visual_layout_cache());
+        assert!(
+            !view.should_reuse_visual_layout_cache(true),
+            "connected, unpainted first screen must not reuse even a key-matching cache"
+        );
+        assert!(
+            !view.should_reuse_visual_layout_cache(false),
+            "mismatched keys already refuse reuse"
+        );
+        view.initial_prompt_painted = true;
+        assert!(
+            view.should_reuse_visual_layout_cache(true),
+            "after a visible first paint, matching keys may reuse the cache"
+        );
+        assert!(
+            !view.should_reuse_visual_layout_cache(false),
+            "mismatched keys still refuse reuse after paint"
+        );
+    }
+
+    #[test]
+    fn disconnected_or_unconnected_view_still_reuses_a_matching_cache() {
+        let mut view = TerminalView::new();
+        view.connected = false;
+        view.initial_prompt_painted = false;
+        assert!(view.should_reuse_visual_layout_cache(true));
+        assert!(!view.should_reuse_visual_layout_cache(false));
     }
 }
