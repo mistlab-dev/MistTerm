@@ -197,6 +197,9 @@ libc = "0.2"
 # IME Control bypass (X11/macOS) + #188 drawRect size gate/catch_unwind.
 # See vendor/winit/MISTTERM_PATCH.md.
 winit = { path = "vendor/winit" }
+# eframe 0.37.0: overdue RedrawRequested on a visible window runs Full, not LogicOnly.
+# See vendor/eframe/MISTTERM_PATCH.md.
+eframe = { path = "vendor/eframe" }
 # egui-winit: stock 0.37 already forwards empty Preedit → egui ImeEvent::Preedit("")
 # which clears MistTerm's overlay; no path patch (S4 / #209).
 

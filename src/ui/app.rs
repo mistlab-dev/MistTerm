@@ -9868,6 +9868,29 @@ impl MistTermApp {
     }
 }
 
+/// 请求一次真正的 Full 绘制，而不是只排队 egui 逻辑。
+///
+/// `ctx.request_repaint()` 只会发出 `UserEvent::RequestRepaint`，最终调用
+/// `Window::request_redraw()`。若合成器扣住 `RedrawRequested`（超过 eframe
+/// 0.37 的 250ms `MISSED_REDRAW_TIMEOUT`），上游会走 `PassMode::LogicOnly`：
+/// 只跑 `App::logic`，不跑 `App::ui` / `TerminalView::show`，画面停在上一帧
+///（Connected + 绿点 + 深色终端）。按键同样只是再要一次 `request_redraw()`，
+/// `run_logic` 不会把新输入写进 `Context`，`x` 会停在 `pending_raw_input` 里，
+/// 直到一次 Full 才进 PTY。
+///
+/// 这里同时：native `Window::request_redraw()`（不经过 outdated UserEvent 过滤），
+/// 以及 `RequestPaintWhileHidden`（窗口若被误判为不可见，Full 时仍跑 ui）。
+/// 可见窗口上逾期的 `RedrawRequested` 由 vendor/eframe 改为走 Full。
+fn request_full_paint(ctx: &egui::Context, frame: &eframe::Frame) {
+    ctx.request_repaint();
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(window) = frame.winit_window() {
+        window.request_redraw();
+    }
+}
+
 impl eframe::App for MistTermApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let p = MistTermUiPersist {
@@ -9909,7 +9932,7 @@ impl eframe::App for MistTermApp {
     // S2（#207）补：把非绘制的状态/轮询驱动（无 UI 侧效应）拆进 logic；只把
     // 「绘制 + 输入驱动的 UI 动作 + 面板/弹窗」留在 ui，轮询调用点同步採到 logic，
     // 防一帧两跑。
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
         crate::ssh::set_repaint_context(ctx);
         // eframe 0.37 在错过 RedrawRequested（例如 Wayland 合成器迟迟不给
@@ -9962,8 +9985,7 @@ impl eframe::App for MistTermApp {
             );
         }
         if ssh_dirty || awaiting_initial_prompt {
-            ctx.request_repaint();
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            request_full_paint(ctx, frame);
         }
         // 监控：`exec` 由 shell 泵串行执行，在此处轮询结果并驱动自动刷新。
         // 掳出 ui（#207）：无论面板是否可见、无论是否重绘，每帧恰好跑一次。

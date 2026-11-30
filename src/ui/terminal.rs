@@ -4374,7 +4374,19 @@ impl TerminalView {
             self.release_ssh_rx_after_drain = false;
             self.ssh_rx = None;
         }
-        vte_dirty || more_pending
+        let dirty = vte_dirty || more_pending;
+        if dirty {
+            // logic / LogicOnly 可能在 show() 之外喂 VTE。丢掉连接后、提示符到达前
+            // 可能缓存的空 galley，让下一次 Full show() 立刻按新 content_epoch 重排。
+            self.mark_ssh_visual_dirty();
+        }
+        dirty
+    }
+
+    /// 队列写入 VTE 后标记画面已过期。不依赖 show() 是否在本滴答运行。
+    fn mark_ssh_visual_dirty(&mut self) {
+        self.visual_layout_cache = None;
+        self.vt_visual_generation = self.vt_visual_generation.wrapping_add(1);
     }
 
     pub fn command_usage_snapshot(&self) -> Vec<(String, u64)> {
@@ -6624,6 +6636,37 @@ impl TerminalView {
             self.connected_at,
             now,
         )
+    }
+
+    #[cfg(test)]
+    fn has_visual_layout_cache(&self) -> bool {
+        self.visual_layout_cache.is_some()
+    }
+
+    #[cfg(test)]
+    fn vt_visual_generation(&self) -> u64 {
+        self.vt_visual_generation
+    }
+
+    #[cfg(test)]
+    fn seed_stale_empty_visual_layout_cache(&mut self) {
+        self.visual_layout_cache = Some(TerminalVisualLayoutCache {
+            vt_gen: self.vt_visual_generation,
+            content_epoch: self.terminal.content_epoch(),
+            cols: self.cols,
+            rows: self.rows,
+            font_bits: self.font_size.to_bits(),
+            line_height_bits: 0,
+            fg: egui::Color32::WHITE,
+            bg: egui::Color32::BLACK,
+            selection: None,
+            layout_job: egui::text::LayoutJob::default(),
+            cell_bgs: Vec::new(),
+            formatted: String::new(),
+            galley: None,
+            display_link_on: false,
+            display_links: Vec::new(),
+        });
     }
 
     fn should_keep_awaiting_initial_prompt(
@@ -8947,6 +8990,44 @@ mod ssh_drain_without_show_tests {
                 && view.terminal.cursor_line_text().contains("mist410@qa"),
             "echo and command output queued after the first prompt must also drain without show(); tail={tail:?} cursor={:?}",
             view.terminal.cursor_line_text()
+        );
+    }
+
+    #[test]
+    fn logic_only_pump_invalidates_stale_empty_galley_for_the_next_show() {
+        // 模拟 Connected 那一帧 Full 画过空终端并写入 visual_layout_cache，之后
+        // 提示符只在 App::logic / LogicOnly 里被抽进 VTE。下一次 show() 必须
+        // 丢掉那份空缓存，按已经喂进的字形重排，而不能等 Enter 才失效。
+        // box 上若合成器立刻给 RedrawRequested，根本走不进 LogicOnly，不能拿
+        // 「box 已经出字」当 :11 已修好的证据。
+        let (mut view, tx) = view_with_queued_ssh();
+        let gen0 = view.vt_visual_generation();
+        view.seed_stale_empty_visual_layout_cache();
+        assert!(view.has_visual_layout_cache());
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"mist410@qa:~$ ".to_vec(),
+        })
+        .unwrap();
+        let theme = Theme::dark();
+        assert!(view.pump_ssh_messages(&theme));
+        assert!(
+            !view.has_visual_layout_cache(),
+            "pump outside show() must drop a pre-prompt empty galley cache"
+        );
+        assert_ne!(
+            view.vt_visual_generation(),
+            gen0,
+            "generation must change so the next show() cannot reuse the empty key"
+        );
+        assert!(
+            view.terminal.cursor_line_text().contains("mist410@qa"),
+            "already-fed prompt must still be in VTE for the next show(); got {:?}",
+            view.terminal.cursor_line_text()
+        );
+        assert!(
+            !view.initial_prompt_painted,
+            "painted flag remains false until a Full show() emits glyphs"
         );
     }
 }
