@@ -4038,10 +4038,12 @@ impl TerminalView {
                                     crate::ssh::ReceiveFeed::Passthrough { data: returned } => {
                                         log::info!(
                                             target: crate::diag_walkthrough::TARGET,
-                                            "process_ssh_messages feed_receive=Passthrough orig={} returned={} (UI continues with ORIGINAL data, not the returned buffer)",
+                                            "process_ssh_messages feed_receive=Passthrough orig={} returned={} (will feed returned buffer to VTE)",
                                             crate::diag_walkthrough::bytes_brief(&data),
                                             crate::diag_walkthrough::bytes_brief(&returned),
                                         );
+                                        // 残尾剥离后的缓冲可能已去掉 leftover/`OO`；必须喂返回值，不能再用原始包。
+                                        rx_stripped_display = Some(returned);
                                     }
                                 }
                             } else if zrqinit_in_data

@@ -34,7 +34,8 @@ struct ZmodemRxSession {
     residue: Vec<u8>,
     /// 接收结束时刻（`SessionComplete`）；作为残尾窗口的起点。
     ended_at: Option<Instant>,
-    /// 单独到达、证据还不够的字面 `00`。先按住：既不进 VTE，也不算已确认残尾。
+    /// 单独到达、证据还不够的字面 `00` 或 ZMODEM 收尾 `OO`。
+    /// 先按住：既不进 VTE，也不算已确认残尾。
     /// 后续分片若是 ESC 序列（bracketed-paste / OSC 标题 / 着色 CSI）或提示符则丢弃；
     /// 只有普通正文才放回显示路径。
     uncertain_hold: Vec<u8>,
@@ -153,6 +154,46 @@ fn leftover_ascii_zero_prefix(data: &[u8]) -> usize {
     }
     n
 }
+
+/// ZHEX 行尾里带高位的 CR/LF（`0x0d 0x8a` = 回车 + 高位换行）。
+fn rx_zhex_high_bit_line_byte(b: u8) -> bool {
+    b == (b'\n' | 0x80) || b == (b'\r' | 0x80)
+}
+
+fn skip_zmodem_line_ending_prefix(data: &[u8]) -> usize {
+    let mut i = 0usize;
+    while i < data.len() && (rx_line_fill_byte(data[i]) || rx_zhex_high_bit_line_byte(data[i])) {
+        i += 1;
+    }
+    i
+}
+
+/// ZMODEM Over-and-Out：`OO`，可带前导 CR/LF / 高位 CR/LF（如 `\\rOO`、`0d 8a` + `OO`）。
+fn leftover_zmodem_oo_prefix(data: &[u8]) -> usize {
+    let i = skip_zmodem_line_ending_prefix(data);
+    if data.get(i..).is_some_and(|s| s.starts_with(b"OO")) {
+        i + 2
+    } else {
+        0
+    }
+}
+
+/// 至少含一个高位 CR/LF 的 ZHEX 行尾残段（可夹带普通 CR/LF）。
+fn leftover_zhex_line_ending_prefix(data: &[u8]) -> usize {
+    let mut i = 0usize;
+    let mut saw_high = false;
+    while i < data.len() && (rx_line_fill_byte(data[i]) || rx_zhex_high_bit_line_byte(data[i])) {
+        if rx_zhex_high_bit_line_byte(data[i]) {
+            saw_high = true;
+        }
+        i += 1;
+    }
+    if saw_high {
+        i
+    } else {
+        0
+    }
+}
 /// 完整的 bracketed-paste CSI（bash 在命令结束后常重开）。
 fn starts_with_bracketed_paste_csi(data: &[u8]) -> bool {
     data.starts_with(b"\x1b[?2004h") || data.starts_with(b"\x1b[?2004l")
@@ -205,6 +246,9 @@ enum ResiduePrefix {
     Commit(usize),
     /// 窗口内单独到达的 `0`/`00`：先按住，等下一分片再决定。
     HoldZeros(usize),
+    /// 残尾窗口内单独到达的 ZMODEM Over-and-Out（`OO` / `\\rOO` / leftover+`OO`）：
+    /// 先按住，等下一分片的 ESC/提示符再丢弃；不得当成普通正文结束窗口。
+    HoldOo(usize),
     /// 不是残尾；整段按普通输出处理（含 CR/LF、着色 CSI、OSC、hex 正文）。
     None,
 }
@@ -222,7 +266,7 @@ fn rx_residue_prefix_len_at(
     within_window: bool,
 ) -> usize {
     match classify_rx_residue_prefix(data, budget, prior_evidence, within_window) {
-        ResiduePrefix::Commit(n) | ResiduePrefix::HoldZeros(n) => n,
+        ResiduePrefix::Commit(n) | ResiduePrefix::HoldZeros(n) | ResiduePrefix::HoldOo(n) => n,
         ResiduePrefix::None => 0,
     }
 }
@@ -252,6 +296,34 @@ fn classify_rx_residue_prefix(
         return ResiduePrefix::None;
     }
 
+    // ZMODEM 收尾 `OO` / ZHEX 高位行尾（`0d 8a`）只在残尾分类里处理，
+    // 不得在普通会话里吞掉用户打出的字母 OO。
+    let oo_n = leftover_zmodem_oo_prefix(&data[..cap]);
+    let zhex_n = leftover_zhex_line_ending_prefix(&data[..cap]);
+    if oo_n > 0 || zhex_n > 0 {
+        let n = oo_n.max(zhex_n);
+        let after = &data[n..];
+        if rest_has_shell_restore_evidence(after) {
+            // 只吞 OO / 高位行尾，ESC/提示符留给 VTE。
+            return ResiduePrefix::Commit(n);
+        }
+        let after_is_fill_only = after.iter().copied().all(|b| {
+            rx_line_fill_byte(b) || rx_zhex_high_bit_line_byte(b)
+        });
+        if after_is_fill_only {
+            if oo_n > 0 {
+                // 窗口内单独到达的 `OO` 先按住；窗口外的字面 OO 放行，避免误吞用户输入。
+                if within_window {
+                    return ResiduePrefix::HoldOo(n + after.len());
+                }
+            } else {
+                // 高位 CR/LF 本身就是 ZHEX 行尾证据，窗内窗外都当作已确认残尾。
+                return ResiduePrefix::Commit(n + after.len());
+            }
+        }
+        // 后面还有协议字节或普通正文：交给下面的主循环（例如 `0d 8a` + `00B08…`）。
+    }
+
     let mut in_protocol = prior_evidence;
     let mut saw_protocol = prior_evidence;
 
@@ -266,7 +338,7 @@ fn classify_rx_residue_prefix(
             saw_protocol = true;
             continue;
         }
-        if rx_protocol_pad_byte(b) {
+        if rx_protocol_pad_byte(b) || rx_zhex_high_bit_line_byte(b) {
             i += 1;
             in_protocol = true;
             saw_protocol = true;
@@ -1146,6 +1218,19 @@ impl LrzszTransfer {
                         // 残尾窗口内单独到达的 `00` 先按住：既不进 VTE，也不算已确认残尾。
                         (ReceiveFeed::Consumed, false)
                     }
+                    ResiduePrefix::HoldOo(n) => {
+                        session.uncertain_hold.extend_from_slice(&combined[..n]);
+                        log::info!(
+                            target: crate::diag_walkthrough::TARGET,
+                            "sz#{} classify=HoldOo eaten={} hold_after={} prefix={} (uncertain_hold enter/append; ZMODEM OO not fed to VTE; window stays open)",
+                            self.rx_seq(),
+                            n,
+                            session.uncertain_hold.len(),
+                            crate::diag_walkthrough::prefix_hex(&combined[..n], 16),
+                        );
+                        // 同一轮 drain 里 `OO` 与提示符常分成两包：先按住 OO，等后续 ESC/提示符再丢弃。
+                        (ReceiveFeed::Consumed, false)
+                    }
                     ResiduePrefix::None => {
                         if within_window && is_line_fill_only(&combined) {
                             log::info!(
@@ -1179,10 +1264,10 @@ impl LrzszTransfer {
                             );
                             let mut out = std::mem::take(&mut session.uncertain_hold);
                             if restore {
-                                // 下一分片是 ESC 序列 / 提示符：先前按住的 `00` 是残尾，丢弃。
+                                // 下一分片是 ESC 序列 / 提示符：先前按住的 `00` / `OO` 是残尾，丢弃。
                                 out.clear();
                             }
-                            // 下一分片是普通正文：把按住的 `00` 放回显示，不得误吞。
+                            // 下一分片是普通正文：把按住的 `00` / `OO` 放回显示，不得误吞。
                             out.extend_from_slice(&combined);
                             // 普通输出已开始（或提示符已恢复）：停止再扫残尾。
                             let clear = !restore || prompt_fragment_pos(&combined).is_some();
@@ -1613,11 +1698,48 @@ mod tests {
 
     fn assert_clean_prompt(rest: &[u8]) {
         assert_eq!(rest, PROMPT, "display path must be the restored prompt only");
-        assert!(!rest.starts_with(b"00"), "literal 00 must not prefix the prompt");
+        assert_no_sz_residue(rest);
+    }
+
+    fn assert_no_sz_residue(rest: &[u8]) {
+        assert!(!rest.starts_with(b"00"), "literal 00 must not prefix the display path");
+        assert!(!rest.starts_with(b"OO"), "ZMODEM OO must not prefix the display path");
+        assert!(
+            rest.first() != Some(&0x8a) && !rest.starts_with(&[0x0d, 0x8a]),
+            "ZHEX leftover 0d 8a must not prefix the display path"
+        );
+        assert!(
+            !rest.contains(&0x8a) && !rest.contains(&(b'\r' | 0x80)),
+            "ZHEX high-bit line ending must not remain for VTE/session log"
+        );
         assert!(
             !rest.windows(3).any(|w| w == b"**B" || w.eq_ignore_ascii_case(b"B08")),
             "ZHEX tail must not remain for VTE/session log"
         );
+    }
+
+    /// 模拟同一轮 `process_ssh_messages` 连续 drain 多个 Output：每段都用返回缓冲（不是原始包）。
+    fn drain_feed(lrzsz: &LrzszTransfer, chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for chunk in chunks {
+            match lrzsz.feed_receive(chunk) {
+                ReceiveFeed::Consumed => {}
+                ReceiveFeed::Stripped { rest } | ReceiveFeed::Passthrough { data: rest } => {
+                    out.extend(rest);
+                }
+            }
+        }
+        out
+    }
+
+    fn transfer_after_session_complete_with_incoming(incoming: Vec<u8>) -> LrzszTransfer {
+        let lrzsz = LrzszTransfer::new("/tmp");
+        let receiver = zmodem2::Receiver::new().expect("zmodem2 receiver");
+        let mut session = ZmodemRxSession::new(receiver, incoming, None);
+        session.ended_at = Some(Instant::now());
+        *lrzsz.recv_side.lock().unwrap() = Some(RecvSide::Active(session));
+        lrzsz.is_active.store(false, Ordering::Relaxed);
+        lrzsz
     }
 
     #[test]
@@ -2311,6 +2433,110 @@ mod tests {
             !lrzsz.has_rx_tail_pending(),
             "new ZMODEM session must close the previous receive residue window"
         );
+    }
+
+    #[test]
+    fn test_rx_residue_prefix_holds_oo_and_zhex_leftover_in_window() {
+        assert_eq!(rx_residue_prefix_len(b"OO", RX_TAIL_RESIDUE_CAP), 2);
+        assert_eq!(rx_residue_prefix_len(b"\rOO", RX_TAIL_RESIDUE_CAP), 3);
+        assert_eq!(rx_residue_prefix_len(&[0x0d, 0x8a], RX_TAIL_RESIDUE_CAP), 2);
+        assert_eq!(
+            rx_residue_prefix_len(&[0x0d, 0x8a, b'O', b'O'], RX_TAIL_RESIDUE_CAP),
+            4
+        );
+
+        let mut glued = b"OO".to_vec();
+        glued.extend_from_slice(PROMPT);
+        assert_eq!(rx_residue_prefix_len(&glued, RX_TAIL_RESIDUE_CAP), 2);
+        assert_clean_prompt(&glued[2..]);
+
+        let mut leftover_prompt = vec![0x0d, 0x8a];
+        leftover_prompt.extend_from_slice(PROMPT);
+        assert_eq!(rx_residue_prefix_len(&leftover_prompt, RX_TAIL_RESIDUE_CAP), 2);
+        assert_clean_prompt(&leftover_prompt[2..]);
+
+        // 窗口外单独到达的字母 OO 不是残尾，避免误吞用户输入。
+        assert_eq!(
+            rx_residue_prefix_len_at(b"OO", RX_TAIL_RESIDUE_CAP, false, false),
+            0
+        );
+        // 窗口外 OO 粘在提示符/CSI 前仍是迟到的 Over-and-Out。
+        let mut late = b"OO".to_vec();
+        late.extend_from_slice(&prompt_with_csi());
+        assert_eq!(
+            rx_residue_prefix_len_at(&late, RX_TAIL_RESIDUE_CAP, false, false),
+            2
+        );
+        assert_eq!(rx_residue_prefix_len(b"OOPS\r\n", RX_TAIL_RESIDUE_CAP), 0);
+        assert_eq!(rx_residue_prefix_len(b"echo OO\r\n", RX_TAIL_RESIDUE_CAP), 0);
+    }
+
+    #[test]
+    fn test_feed_receive_split_oo_then_prompt_same_drain() {
+        // 第一次 sz 的日志形态：同一轮 drain 里先到 2 字节 `OO`，再到提示符。
+        // 必须按住 OO、窗口保持打开，提示符到达后丢掉 OO。
+        let lrzsz = transfer_after_session_complete();
+        let out = drain_feed(&lrzsz, &[b"OO", PROMPT]);
+        assert_clean_prompt(&out);
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_oo_prepended_to_prompt() {
+        let lrzsz = transfer_after_session_complete();
+        let mut data = b"OO".to_vec();
+        data.extend_from_slice(PROMPT);
+        match lrzsz.feed_receive(&data) {
+            ReceiveFeed::Stripped { rest } => assert_clean_prompt(&rest),
+            other => panic!("expected Stripped prompt without OO, got {other:?}"),
+        }
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_cr_oo_then_prompt() {
+        let lrzsz = transfer_after_session_complete();
+        let out = drain_feed(&lrzsz, &[b"\rOO", PROMPT]);
+        assert_clean_prompt(&out);
+        assert!(!out.contains(&b'\r'));
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_leftover_0d8a_plus_prompt_second_sz_style() {
+        // 第二次 sz：SessionComplete leftover 是 `0d 8a`，下一包直接是带 ESC 的提示符。
+        // 返回缓冲里不得再带 ZHEX 行尾；UI 会喂返回缓冲，所以这里必须剥干净。
+        let lrzsz = transfer_after_session_complete_with_incoming(vec![0x0d, 0x8a]);
+        match lrzsz.feed_receive(&bash_restore_prompt()) {
+            ReceiveFeed::Stripped { rest } | ReceiveFeed::Passthrough { data: rest } => {
+                assert_eq!(rest, bash_restore_prompt());
+                assert_no_sz_residue(&rest);
+            }
+            other => panic!("expected clean restore prompt without 0d 8a, got {other:?}"),
+        }
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_leftover_0d8a_split_oo_then_prompt() {
+        let lrzsz = transfer_after_session_complete_with_incoming(vec![0x0d, 0x8a]);
+        let prompt = bash_restore_prompt();
+        let out = drain_feed(&lrzsz, &[b"OO", prompt.as_slice()]);
+        assert_eq!(out, prompt);
+        assert_no_sz_residue(&out);
+        assert!(!lrzsz.has_rx_tail_pending());
+    }
+
+    #[test]
+    fn test_feed_receive_after_window_lone_oo_is_not_swallowed() {
+        let lrzsz = transfer_after_session_complete_ended_ago(
+            RX_TAIL_WINDOW + Duration::from_millis(500),
+        );
+        match lrzsz.feed_receive(b"OO") {
+            ReceiveFeed::Passthrough { data } => assert_eq!(data, b"OO"),
+            other => panic!("lone OO after the residue window must stay visible, got {other:?}"),
+        }
+        assert!(!lrzsz.has_rx_tail_pending());
     }
 
     #[test]
