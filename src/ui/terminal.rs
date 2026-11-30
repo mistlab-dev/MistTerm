@@ -2557,7 +2557,7 @@ impl TerminalView {
                 self.terminal_focused,
             );
         }
-        let terminal_dirty = self.process_ssh_messages(theme);
+        let terminal_dirty = self.pump_ssh_messages(theme);
         if self.shows_persistent_disconnect_banner() {
             // 横幅在本帧 show() 之前已排过版，再要一帧才能画出来。
             ui.ctx().request_repaint();
@@ -3804,6 +3804,15 @@ impl TerminalView {
         }
     }
 
+    /// 消费 SSH 接收队列并写入 VTE。不依赖 `show()`、键盘焦点或本帧是否绘制。
+    ///
+    /// `App::logic` 在每次逻辑滴答（含 eframe 0.37 的 LogicOnly、只有 `logic` 没有 `ui`）
+    /// 调用，避免 Connected 之后的首包停在通道里，直到按键才被 `show()` 抽走。
+    /// 非活动标签的 [`Self::pump_ssh_only`] 与活动标签的 [`Self::show`] 也走这里。
+    pub fn pump_ssh_messages(&mut self, theme: &Theme) -> bool {
+        self.process_ssh_messages(theme)
+    }
+
     /// 非活动标签仅消费 SSH 接收队列；若有新内容写入 VTE 则返回 `true`(用于低频重绘)。
     pub fn pump_ssh_only(&mut self, theme: &Theme) -> bool {
         if crate::diag_walkthrough::should_log_show() {
@@ -3818,7 +3827,7 @@ impl TerminalView {
                 self.lrzsz.has_rx_tail_pending(),
             );
         }
-        self.process_ssh_messages(theme)
+        self.pump_ssh_messages(theme)
     }
 
     /// FUNCTIONAL_SPEC §2.4：粘贴分片写入 PTY(每批 ≤4096 字节、不切断 UTF-8，间隔 5ms)。
@@ -4262,7 +4271,7 @@ impl TerminalView {
                         self.initial_prompt_painted = false;
                         log::info!(
                             target: crate::diag_walkthrough::TARGET,
-                            "SSH Connected; connected_at set; subsequent Output is drained only when process_ssh_messages / show / pump_ssh_only runs"
+                            "SSH Connected; connected_at set; subsequent Output is drained by pump_ssh_messages (App::logic, show, or pump_ssh_only)"
                         );
                         self.terminal_wants_keyboard = true;
                         self.terminal_focused = true;
@@ -8851,5 +8860,93 @@ mod post_transfer_focus_tests {
         let mut view = unfocused_view();
         view.cancel_rz_upload_selection();
         assert_focus_restored(&view, "cancel_rz_upload_selection");
+    }
+}
+
+
+#[cfg(test)]
+mod ssh_drain_without_show_tests {
+    use super::*;
+
+    fn view_with_queued_ssh() -> (TerminalView, mpsc::Sender<SshMessage>) {
+        let mut view = TerminalView::new();
+        let (tx, rx) = mpsc::channel();
+        view.ssh_rx = Some(rx);
+        view.connected = true;
+        view.connected_at = Some(Instant::now());
+        // 故意不聚焦、也不调用 show()：模拟 App::logic / LogicOnly 滴答。
+        view.terminal_focused = false;
+        view.pending_focus_terminal = false;
+        (view, tx)
+    }
+
+    #[test]
+    fn pump_ssh_messages_feeds_first_prompt_without_show_or_focus() {
+        let (mut view, tx) = view_with_queued_ssh();
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"mist410@qa:~$ ".to_vec(),
+        })
+        .unwrap();
+        let theme = Theme::dark();
+        assert!(
+            view.pump_ssh_messages(&theme),
+            "first SSH output must be reported as VTE-dirty"
+        );
+        assert!(
+            view.terminal.cursor_line_text().contains("mist410@qa"),
+            "first SSH output must enter VTE even if show() never ran; got {:?}",
+            view.terminal.cursor_line_text()
+        );
+        assert!(
+            !view.initial_prompt_painted,
+            "painted flag is reserved for a later show() that actually emits glyphs"
+        );
+        assert!(view.wants_initial_prompt_repaint(Instant::now()));
+    }
+
+    #[test]
+    fn second_logic_pump_does_not_duplicate_an_empty_queue() {
+        let (mut view, tx) = view_with_queued_ssh();
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"mist413z@qa % ".to_vec(),
+        })
+        .unwrap();
+        let theme = Theme::dark();
+        assert!(view.pump_ssh_messages(&theme));
+        let once = view.terminal.cursor_line_text();
+        assert!(once.contains("mist413z@qa"), "{once:?}");
+        assert!(
+            !view.pump_ssh_messages(&theme),
+            "empty drain after the queue is empty must not look dirty"
+        );
+        assert_eq!(view.terminal.cursor_line_text(), once);
+    }
+
+    #[test]
+    fn subsequent_output_is_drained_on_a_later_logic_pump() {
+        let (mut view, tx) = view_with_queued_ssh();
+        let theme = Theme::dark();
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"mist410@qa:~$ ".to_vec(),
+        })
+        .unwrap();
+        assert!(view.pump_ssh_messages(&theme));
+        tx.send(SshMessage::Output {
+            session_id: 0,
+            data: b"ls\r\nREADME\r\nmist410@qa:~$ ".to_vec(),
+        })
+        .unwrap();
+        assert!(view.pump_ssh_messages(&theme));
+        // tail_plain_text 从网格最底一行往上取；默认行列下面还有空行，必须取得足够深。
+        let tail = view.tail_plain_text(256);
+        assert!(
+            tail.contains("README")
+                && view.terminal.cursor_line_text().contains("mist410@qa"),
+            "echo and command output queued after the first prompt must also drain without show(); tail={tail:?} cursor={:?}",
+            view.terminal.cursor_line_text()
+        );
     }
 }

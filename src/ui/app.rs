@@ -9912,6 +9912,24 @@ impl eframe::App for MistTermApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 尽早登记，让 SSH 泵线程在终端 show() 之前就能 request_repaint。
         crate::ssh::set_repaint_context(ctx);
+        // eframe 0.37 在错过 RedrawRequested（例如 Wayland 合成器迟迟不给
+        // frame callback，见 eframe `PassMode::LogicOnly` / `MISSED_REDRAW_TIMEOUT`）
+        // 时只会跑 App::logic，不跑 ui / TerminalView::show。原先只在 show()
+        // 或非活动窗格的 pump_ssh_only 里抽 SSH 队列，首屏提示符会停在通道里：
+        // 标签已经 Connected、绿点已亮，终端却整块深色，直到按键强制一次 Full
+        // 绘制才把已经到达的提示符画出来；唤醒键的回显还要再等下一次 ui，
+        // 看起来就像「打字后才出提示符，唤醒命令和输出不显示」。
+        // 在每次 logic 滴答（含 LogicOnly）抽走所有窗格的队列，再请求重绘把
+        // 已经写入 VTE 的提示符画出来。不把唤醒完全交给 8s 重绘看门狗。
+        let theme = self.theme_manager.current_theme().clone();
+        let mut ssh_dirty = false;
+        for tab in &mut self.tabs {
+            for pane in &mut tab.panes {
+                if pane.terminal.pump_ssh_messages(&theme) {
+                    ssh_dirty = true;
+                }
+            }
+        }
         let now = std::time::Instant::now();
         let awaiting_initial_prompt = self
             .tabs
@@ -9926,22 +9944,24 @@ impl eframe::App for MistTermApp {
         });
         if crate::diag_walkthrough::should_log_logic()
             || key_pressed + text_events + ime_commit > 0
+            || ssh_dirty
         {
             log::info!(
                 target: crate::diag_walkthrough::TARGET,
-                "App::logic tick={} ui_ticks={} show_ticks={} ctx_set={} awaiting_initial_prompt={} request_repaint_16ms={} keys_pressed={} text_events={} ime_commit={}",
+                "App::logic tick={} ui_ticks={} show_ticks={} ctx_set={} awaiting_initial_prompt={} ssh_dirty={} request_repaint_16ms={} keys_pressed={} text_events={} ime_commit={}",
                 crate::diag_walkthrough::logic_count(),
                 crate::diag_walkthrough::ui_count(),
                 crate::diag_walkthrough::show_count(),
                 crate::ssh::has_repaint_context(),
                 awaiting_initial_prompt,
-                awaiting_initial_prompt,
+                ssh_dirty,
+                ssh_dirty || awaiting_initial_prompt,
                 key_pressed,
                 text_events,
                 ime_commit,
             );
         }
-        if awaiting_initial_prompt {
+        if ssh_dirty || awaiting_initial_prompt {
             ctx.request_repaint();
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
