@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::collections::HashSet;
 use std::time::Instant;
 
 use winit::{
@@ -15,7 +16,8 @@ use crate::{
     native::{
         event_loop_context,
         repaint_schedule::{
-            control_flow_from_next_wake, overdue_pass_mode, visible_redraw_deadline,
+            control_flow_from_next_wake, due_visible_action, overdue_pass_mode,
+            throttle_visible_repaint_at, DueVisibleAction,
         },
         winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
     },
@@ -91,6 +93,15 @@ struct WinitAppWrapper<T: WinitApp> {
     /// Windows we asked to redraw, and when to give up waiting for their `RedrawRequested`.
     windows_redraw_deadlines: HashMap<WindowId, Instant>,
 
+    /// Windows that already ran a Full present in the current event-handler
+    /// stack. Their delay-0 follow-up is throttled instead of re-entering Full.
+    windows_just_painted: HashSet<WindowId>,
+
+    /// `check_redraw_requests` re-enters via `handle_event_result`. Depth 1
+    /// applies the visible-window 16ms throttle and then clears
+    /// `windows_just_painted`.
+    redraw_check_depth: u32,
+
     winit_app: T,
     return_result: Result<(), crate::Error>,
     run_and_return: bool,
@@ -101,6 +112,8 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
+            windows_just_painted: HashSet::new(),
+            redraw_check_depth: 0,
             winit_app,
             return_result: Ok(()),
             run_and_return,
@@ -202,9 +215,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     }
 
     fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+        self.redraw_check_depth = self.redraw_check_depth.saturating_add(1);
         let now = Instant::now();
 
         let mut invisible_window_ids = Vec::new();
+        let mut visible_due_ids = Vec::new();
 
         self.windows_next_repaint_times
             .retain(|window_id, repaint_time| {
@@ -221,27 +236,44 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     if is_invisible_or_minimized(&window) {
                         invisible_window_ids.push(*window_id);
                     } else {
-                        log::trace!("request_redraw for {window_id:?}");
-                        // Don't switch to `ControlFlow::Poll` here. `request_redraw`
-                        // is enough to wake the event loop, and on Wayland the
-                        // `RedrawRequested` event is only delivered once the
-                        // compositor sends a frame callback. Polling in the meantime
-                        // busy-loops a whole CPU core.
-                        // See https://github.com/emilk/egui/issues/8326.
-                        window.request_redraw();
-                        // Visible windows must not sleep on ControlFlow::Wait for a
-                        // compositor-gated RedrawRequested. Arm a short Full fallback.
-                        let deadline = visible_redraw_deadline(now);
-                        self.windows_redraw_deadlines
-                            .entry(*window_id)
-                            .and_modify(|t| *t = (*t).min(deadline))
-                            .or_insert(deadline);
+                        // Do not only request_redraw() here. On Wayland, a
+                        // preceding pre_present_notify leaves
+                        // frame_callback_state == Requested, and winit then
+                        // withholds RedrawRequested. The timer / UserEvent
+                        // that woke us must itself run Full and present.
+                        visible_due_ids.push(*window_id);
                     }
                 } else {
                     log::trace!("No window found for {window_id:?}");
                 }
                 false
             });
+
+        // Visible windows whose repaint time is due: present now. Upstream
+        // (and 3bba1c9) only called request_redraw() and waited for
+        // RedrawRequested; that never arrives while a Wayland frame
+        // callback is in flight. Hidden/minimized windows keep the
+        // existing 100ms Full path below.
+        for window_id in &visible_due_ids {
+            match due_visible_action(self.windows_just_painted.contains(window_id)) {
+                DueVisibleAction::Throttle => {
+                    let not_before = throttle_visible_repaint_at(now, Instant::now());
+                    self.windows_next_repaint_times
+                        .entry(*window_id)
+                        .and_modify(|t| *t = not_before)
+                        .or_insert(not_before);
+                }
+                DueVisibleAction::RunFull => {
+                    self.windows_just_painted.insert(*window_id);
+                    self.windows_redraw_deadlines.remove(window_id);
+                    log::trace!("repaint time is due for {window_id:?}: running Full");
+                    let event_result =
+                        self.winit_app
+                            .run_ui_and_paint(event_loop, *window_id, PassMode::Full);
+                    self.handle_event_result(event_loop, event_result);
+                }
+            }
+        }
 
         // Paint invisible windows directly, since they won't receive
         // RedrawRequested events on Windows. This ensures that viewport
@@ -297,6 +329,7 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     .is_none_or(|window| is_invisible_or_minimized(&window));
                 let mode = overdue_pass_mode(hidden);
                 log::trace!("RedrawRequested is overdue for {window_id:?}: running {mode:?}");
+                self.windows_just_painted.insert(window_id);
                 let event_result =
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, mode);
@@ -309,6 +342,22 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // `ControlFlow::Poll` set earlier was never undone once the last timed
         // repaint had been consumed, leaving the loop spinning.
         // See https://github.com/emilk/egui/issues/8326.
+        if self.redraw_check_depth == 1 {
+            // A Full pass in this stack often returns RepaintAt(now) because
+            // request_repaint() is delay 0. If we leave that in the map, the
+            // next new_events / WaitUntil(now) would immediately Full again
+            // and spin. Clamp those times out by 16ms. Do not invent a wake
+            // for a window that did not ask for another paint.
+            let now = Instant::now();
+            for window_id in &self.windows_just_painted {
+                if let Some(t) = self.windows_next_repaint_times.get_mut(window_id) {
+                    *t = throttle_visible_repaint_at(*t, now);
+                }
+            }
+            self.windows_just_painted.clear();
+        }
+        self.redraw_check_depth = self.redraw_check_depth.saturating_sub(1);
+
         let next_repaint_time = core::iter::chain(
             self.windows_next_repaint_times.values(),
             self.windows_redraw_deadlines.values(),
@@ -437,6 +486,7 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
                     self.windows_redraw_deadlines.remove(&window_id);
+                    self.windows_just_painted.insert(window_id);
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, PassMode::Full)
                 }

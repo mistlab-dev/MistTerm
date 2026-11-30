@@ -50,15 +50,22 @@ expose, or a surface commit).
 - After a logic or Full pass, honor the requested repaint delay and return
   `EventResult::RepaintAt` so `check_redraw_requests` arms
   `ControlFlow::WaitUntil` in the same stack, without waiting for a UserEvent.
-  Immediate or ≤16ms requests are due now.
-- When `request_redraw` is issued for a visible window, the Full fallback
-  deadline is 16ms (not 250ms). If `RedrawRequested` still does not arrive,
-  the overdue branch runs `PassMode::Full` for a visible window (unchanged
-  policy) and `LogicOnly` if hidden or minimized.
-- Hidden/minimized windows keep their delay and the 100ms throttle; they do
-  not get a 16ms hot loop.
+- When that timer (or a `UserEvent::RequestRepaint`) is due for a *visible*
+  window, the event loop runs `PassMode::Full` and presents itself. It does
+  **not** only call `Window::request_redraw()` and wait for a compositor
+  `RedrawRequested`. That is the path that stays dark when Wayland holds a
+  frame callback (`frame_callback_state == Requested` → winit returns
+  `None` instead of `RedrawRequested`).
+- A Full pass almost always ends with delay 0 (`request_repaint` sets
+  `outstanding = 1`). Running Full again in the same stack would recurse.
+  If this stack already presented the window, the next wake is delayed by
+  at least 16ms (`throttle_visible_repaint_at`). That is a throttle, not a
+  paint.
+- Hidden/minimized windows keep their delay and the 100ms throttle; they
+  do not get a 16ms hot loop.
 
 Do not treat a box already-paints result as proof this path is unused: some
-displays deliver `RedrawRequested` immediately and never enter the overdue
-branch. The unit tests in `repaint_schedule.rs` cover the withheld-redraw
-timer policy without a compositor.
+displays deliver `RedrawRequested` immediately and never need the timer-wake
+Full path. The unit tests in `repaint_schedule.rs` cover the withheld-redraw
+policy (due visible time runs Full; same-stack delay 0 is throttled) without
+a compositor.

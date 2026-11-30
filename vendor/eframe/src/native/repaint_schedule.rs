@@ -96,6 +96,43 @@ pub fn overdue_pass_mode(is_hidden: bool) -> PassMode {
     }
 }
 
+/// What to do when a *visible* window's next-repaint instant is already due.
+///
+/// `3bba1c9` armed `WaitUntil` in the same stack as the pass result, but
+/// `check_redraw_requests` still only called `Window::request_redraw()` when
+/// that time came and then waited for `RedrawRequested`. On Wayland,
+/// `pre_present_notify` leaves `frame_callback_state == Requested`, and winit
+/// then returns `None` instead of `RedrawRequested`. A 16ms fallback that
+/// never itself presents leaves the last Full frame on screen (Connected
+/// chrome, still-dark pane; `x` has no echo because `App::ui` is not running).
+///
+/// If this window was already presented in the current event-handler stack,
+/// running Full again would recurse: the pass's `request_repaint()` (delay 0)
+/// is `RepaintAt(now)`, which is immediately due. Throttle that wake instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DueVisibleAction {
+    /// Run [`PassMode::Full`] and present from the timer / UserEvent path itself.
+    RunFull,
+    /// Already presented in this stack; keep a `WaitUntil` at least
+    /// [`VISIBLE_REDRAW_FALLBACK`] out.
+    Throttle,
+}
+
+pub fn due_visible_action(already_painted_this_stack: bool) -> DueVisibleAction {
+    if already_painted_this_stack {
+        DueVisibleAction::Throttle
+    } else {
+        DueVisibleAction::RunFull
+    }
+}
+
+/// After a visible window was just presented, do not honor a delay-0
+/// `RepaintAt(now)` in the same stack. The next self-wake is at least
+/// [`VISIBLE_REDRAW_FALLBACK`] later. Longer delays are left alone.
+pub fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
+    when.max(visible_redraw_deadline(now))
+}
+
 pub fn control_flow_from_next_wake(next: Option<Instant>) -> ControlFlow {
     match next {
         Some(t) => ControlFlow::WaitUntil(t),
@@ -110,7 +147,10 @@ mod tests {
     #[test]
     fn max_delay_means_no_request() {
         assert_eq!(requested_repaint_delay(Duration::MAX), None);
-        assert_eq!(requested_repaint_delay(Duration::ZERO), Some(Duration::ZERO));
+        assert_eq!(
+            requested_repaint_delay(Duration::ZERO),
+            Some(Duration::ZERO)
+        );
         assert_eq!(
             requested_repaint_delay(Duration::from_millis(16)),
             Some(Duration::from_millis(16))
@@ -208,13 +248,31 @@ mod tests {
         assert_eq!(scheduled, Duration::ZERO);
         let now = Instant::now();
         assert_eq!(
-            scheduled_wake(
-                false,
-                false,
-                requested_repaint_delay(scheduled),
-                now
-            ),
+            scheduled_wake(false, false, requested_repaint_delay(scheduled), now),
             ScheduledWake::RepaintAt(now)
         );
+    }
+
+    #[test]
+    fn due_visible_timer_runs_full_unless_this_stack_already_presented() {
+        // Timer wake / UserEvent: present ourselves. Same-stack re-entry
+        // after that Full must throttle, not recurse.
+        assert_eq!(due_visible_action(false), DueVisibleAction::RunFull);
+        assert_eq!(due_visible_action(true), DueVisibleAction::Throttle);
+    }
+
+    #[test]
+    fn delay_zero_after_a_present_is_throttled_to_the_fallback_interval() {
+        let now = Instant::now();
+        assert_eq!(
+            throttle_visible_repaint_at(now, now),
+            now + VISIBLE_REDRAW_FALLBACK
+        );
+        assert_eq!(
+            throttle_visible_repaint_at(now + Duration::from_millis(1), now),
+            now + VISIBLE_REDRAW_FALLBACK
+        );
+        let later = now + Duration::from_millis(500);
+        assert_eq!(throttle_visible_repaint_at(later, now), later);
     }
 }
