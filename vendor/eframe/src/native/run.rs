@@ -16,8 +16,10 @@ use crate::{
     native::{
         event_loop_context,
         repaint_schedule::{
-            control_flow_from_next_wake, due_visible_action, overdue_pass_mode,
-            throttle_visible_repaint_at, DueVisibleAction,
+            control_flow_from_next_wake, due_visible_action_detailed,
+            input_bypasses_present_throttle, may_present_due_full, overdue_pass_mode,
+            throttle_visible_repaint_at, visible_redraw_deadline, DueVisibleAction,
+            EventLoopPhase, InteractiveInput,
         },
         winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
     },
@@ -97,6 +99,17 @@ struct WinitAppWrapper<T: WinitApp> {
     /// stack. Their delay-0 follow-up is throttled instead of re-entering Full.
     windows_just_painted: HashSet<WindowId>,
 
+    /// Earliest instant at which the due-path may self-present this window
+    /// again, unless unconsumed click/key input arrived after the last present.
+    /// Survives across iterations so a delay-0 `UserEvent` cannot undo the
+    /// 16ms throttle with `min(when, now)`.
+    windows_not_before: HashMap<WindowId, Instant>,
+
+    /// Click / key / IME / scroll / touch arrived since this window was last
+    /// presented. `about_to_wait` may Full despite the 16ms floor so that
+    /// input is not left sitting in pending until a wake that never comes.
+    windows_unconsumed_input: HashSet<WindowId>,
+
     /// `check_redraw_requests` re-enters via `handle_event_result`. Depth 1
     /// applies the visible-window 16ms throttle and then clears
     /// `windows_just_painted`.
@@ -107,12 +120,27 @@ struct WinitAppWrapper<T: WinitApp> {
     run_and_return: bool,
 }
 
+fn interactive_input_kind(event: &winit::event::WindowEvent) -> InteractiveInput {
+    use winit::event::WindowEvent;
+    match event {
+        WindowEvent::MouseInput { .. } => InteractiveInput::PointerButton,
+        WindowEvent::KeyboardInput { .. } => InteractiveInput::Key,
+        WindowEvent::Ime(_) => InteractiveInput::Ime,
+        WindowEvent::MouseWheel { .. } => InteractiveInput::Scroll,
+        WindowEvent::Touch { .. } => InteractiveInput::Touch,
+        WindowEvent::CursorMoved { .. } => InteractiveInput::CursorMove,
+        _ => InteractiveInput::Other,
+    }
+}
+
 impl<T: WinitApp> WinitAppWrapper<T> {
     fn new(winit_app: T, run_and_return: bool) -> Self {
         Self {
             windows_next_repaint_times: HashMap::default(),
             windows_redraw_deadlines: HashMap::default(),
             windows_just_painted: HashSet::new(),
+            windows_not_before: HashMap::default(),
+            windows_unconsumed_input: HashSet::new(),
             redraw_check_depth: 0,
             winit_app,
             return_result: Ok(()),
@@ -211,12 +239,30 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        self.check_redraw_requests(event_loop);
+        // Arm WaitUntil only. A due Full here would run mid-batch, before
+        // remaining WindowEvents, and a delay-0 UserEvent would also undo
+        // the 16ms throttle.
+        self.check_redraw_requests(event_loop, EventLoopPhase::HandleEventResult);
     }
 
-    fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop) {
+    fn mark_presented(&mut self, window_id: WindowId) {
+        self.windows_just_painted.insert(window_id);
+        self.windows_redraw_deadlines.remove(&window_id);
+        self.windows_unconsumed_input.remove(&window_id);
+        self.windows_not_before
+            .insert(window_id, visible_redraw_deadline(Instant::now()));
+    }
+
+    fn note_window_input(&mut self, window_id: WindowId, event: &winit::event::WindowEvent) {
+        if input_bypasses_present_throttle(interactive_input_kind(event)) {
+            self.windows_unconsumed_input.insert(window_id);
+        }
+    }
+
+    fn check_redraw_requests(&mut self, event_loop: &ActiveEventLoop, phase: EventLoopPhase) {
         self.redraw_check_depth = self.redraw_check_depth.saturating_add(1);
         let now = Instant::now();
+        let allow_present = may_present_due_full(phase);
 
         let mut invisible_window_ids = Vec::new();
         let mut visible_due_ids = Vec::new();
@@ -240,7 +286,9 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                         // preceding pre_present_notify leaves
                         // frame_callback_state == Requested, and winit then
                         // withholds RedrawRequested. The timer / UserEvent
-                        // that woke us must itself run Full and present.
+                        // that woke us must itself run Full and present —
+                        // but only from about_to_wait, after this iteration's
+                        // remaining WindowEvents have gone into pending.
                         visible_due_ids.push(*window_id);
                     }
                 } else {
@@ -249,23 +297,60 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                 false
             });
 
+        // A click or key may have arrived after a present (or after a
+        // previous iteration whose 16ms floor is still active). Those
+        // windows are not necessarily in visible_due_ids — the floor
+        // reinserted a future time. Still present them from about_to_wait
+        // so the throttle does not leave that input in pending.
+        if allow_present {
+            let pending_input: Vec<WindowId> = self
+                .windows_unconsumed_input
+                .iter()
+                .copied()
+                .filter(|id| !visible_due_ids.contains(id) && !invisible_window_ids.contains(id))
+                .collect();
+            for window_id in pending_input {
+                if let Some(window) = self.winit_app.window(window_id) {
+                    if is_invisible_or_minimized(&window) {
+                        invisible_window_ids.push(window_id);
+                    } else {
+                        visible_due_ids.push(window_id);
+                    }
+                }
+            }
+        }
+
         // Visible windows whose repaint time is due: present now. Upstream
         // (and 3bba1c9) only called request_redraw() and waited for
         // RedrawRequested; that never arrives while a Wayland frame
         // callback is in flight. Hidden/minimized windows keep the
         // existing 100ms Full path below.
         for window_id in &visible_due_ids {
-            match due_visible_action(self.windows_just_painted.contains(window_id)) {
+            let action = if allow_present {
+                due_visible_action_detailed(
+                    self.windows_just_painted.contains(window_id),
+                    self.windows_not_before.get(window_id).copied(),
+                    Some(Instant::now()),
+                    self.windows_unconsumed_input.contains(window_id),
+                )
+            } else {
+                DueVisibleAction::Throttle
+            };
+            match action {
                 DueVisibleAction::Throttle => {
-                    let not_before = throttle_visible_repaint_at(now, Instant::now());
+                    let floor = self
+                        .windows_not_before
+                        .get(window_id)
+                        .copied()
+                        .unwrap_or_else(|| throttle_visible_repaint_at(now, Instant::now()));
+                    let not_before = throttle_visible_repaint_at(floor, Instant::now());
                     self.windows_next_repaint_times
                         .entry(*window_id)
                         .and_modify(|t| *t = not_before)
                         .or_insert(not_before);
                 }
                 DueVisibleAction::RunFull => {
-                    self.windows_just_painted.insert(*window_id);
-                    self.windows_redraw_deadlines.remove(window_id);
+                    self.mark_presented(*window_id);
                     log::trace!("repaint time is due for {window_id:?}: running Full");
                     let event_result =
                         self.winit_app
@@ -277,8 +362,18 @@ impl<T: WinitApp> WinitAppWrapper<T> {
 
         // Paint invisible windows directly, since they won't receive
         // RedrawRequested events on Windows. This ensures that viewport
-        // commands like Visible(true) are still processed.
+        // commands like Visible(true) are still processed. Defer to
+        // about_to_wait when we are mid-batch so we do not present ahead
+        // of remaining events for a window that becomes visible mid-loop.
         for window_id in &invisible_window_ids {
+            if !allow_present {
+                let next_paint = Instant::now() + INVISIBLE_WINDOW_REPAINT_INTERVAL;
+                self.windows_next_repaint_times
+                    .entry(*window_id)
+                    .and_modify(|t| *t = (*t).min(next_paint))
+                    .or_insert(now);
+                continue;
+            }
             let event_result =
                 self.winit_app
                     .run_ui_and_paint(event_loop, *window_id, PassMode::Full);
@@ -307,6 +402,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             .map(|(window_id, _)| *window_id)
             .collect();
         for window_id in overdue_window_ids {
+            if !allow_present {
+                // Keep the deadline; about_to_wait will present.
+                continue;
+            }
             // `handle_event_result` re-enters `check_redraw_requests`, which may already
             // have handled this window, so only run it if the deadline is still there:
             if self.windows_redraw_deadlines.remove(&window_id).is_some() {
@@ -329,7 +428,11 @@ impl<T: WinitApp> WinitAppWrapper<T> {
                     .is_none_or(|window| is_invisible_or_minimized(&window));
                 let mode = overdue_pass_mode(hidden);
                 log::trace!("RedrawRequested is overdue for {window_id:?}: running {mode:?}");
-                self.windows_just_painted.insert(window_id);
+                if hidden {
+                    self.windows_just_painted.insert(window_id);
+                } else {
+                    self.mark_presented(window_id);
+                }
                 let event_result =
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, mode);
@@ -352,6 +455,19 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             for window_id in &self.windows_just_painted {
                 if let Some(t) = self.windows_next_repaint_times.get_mut(window_id) {
                     *t = throttle_visible_repaint_at(*t, now);
+                }
+            }
+            // A delay-0 UserEvent may have written a past instant via
+            // RepaintAt min(). If that stays in the map, ControlFlow::WaitUntil
+            // is already due and the loop busy-wakes even when we refuse to
+            // present. Clamp to the durable floor unless unconsumed input
+            // still needs a trailing Full (about_to_wait will see it).
+            for (window_id, t) in self.windows_next_repaint_times.iter_mut() {
+                if self.windows_unconsumed_input.contains(window_id) {
+                    continue;
+                }
+                if let Some(floor) = self.windows_not_before.get(window_id).copied() {
+                    *t = (*t).max(floor);
                 }
             }
             self.windows_just_painted.clear();
@@ -482,8 +598,10 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         // been delivered into pending input. A visible window whose
         // next-repaint instant is due presents itself here, so a compositor
         // that withholds RedrawRequested still self-wakes, but not ahead of
-        // this iteration's input.
-        self.check_redraw_requests(event_loop);
+        // this iteration's input. If this iteration already presented and
+        // a click or key arrived after that present, we Full once more so
+        // the 16ms throttle cannot drop that pending input.
+        self.check_redraw_requests(event_loop, EventLoopPhase::AboutToWait);
     }
 
     fn window_event(
@@ -498,12 +616,14 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         event_loop_context::with_event_loop_context(event_loop, move || {
             let event_result = match event {
                 winit::event::WindowEvent::RedrawRequested => {
-                    self.windows_redraw_deadlines.remove(&window_id);
-                    self.windows_just_painted.insert(window_id);
+                    self.mark_presented(window_id);
                     self.winit_app
                         .run_ui_and_paint(event_loop, window_id, PassMode::Full)
                 }
-                _ => self.winit_app.window_event(event_loop, window_id, event),
+                _ => {
+                    self.note_window_input(window_id, &event);
+                    self.winit_app.window_event(event_loop, window_id, event)
+                }
             };
 
             self.handle_event_result(event_loop, event_result);

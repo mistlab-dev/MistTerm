@@ -109,21 +109,110 @@ pub fn overdue_pass_mode(is_hidden: bool) -> PassMode {
 /// If this window was already presented in the current event-handler stack,
 /// running Full again would recurse: the pass's `request_repaint()` (delay 0)
 /// is `RepaintAt(now)`, which is immediately due. Throttle that wake instead.
+///
+/// `356ef84` moved the due Full out of `new_events`, but that was not enough:
+/// `handle_event_result` still called `check_redraw_requests` after every
+/// event. A Full pass posts `UserEvent::RequestRepaint { when: now }`
+/// (`request_repaint` delay 0). That event is typically the first event of
+/// the *next* iteration, its `when` is already past, and `RepaintAt` is
+/// merged with `min()`, which undoes the 16ms throttle. The due path then
+/// Fulls before remaining `WindowEvent`s (clicks, keys) and repeats as fast
+/// as paint+present (~144 fps on an idle welcome). Official 1.3.24 / `3bba1c9`
+/// did not self-present on that path, so they did not spin on the same
+/// display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DueVisibleAction {
     /// Run [`PassMode::Full`] and present from the timer / UserEvent path itself.
     RunFull,
-    /// Already presented in this stack; keep a `WaitUntil` at least
-    /// [`VISIBLE_REDRAW_FALLBACK`] out.
+    /// Already presented, or still inside the post-present floor; keep a
+    /// `WaitUntil` at least [`VISIBLE_REDRAW_FALLBACK`] out.
     Throttle,
 }
 
+/// A winit `ApplicationHandler` callback in one event-loop iteration.
+///
+/// winit order: `new_events` → this iteration's `WindowEvent`s / `UserEvent`s
+/// (each of which ends in `handle_event_result`) → `about_to_wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventLoopPhase {
+    /// Start of the iteration, before this iteration's clicks, keys, and
+    /// any `RedrawRequested` have been delivered into pending input.
+    /// Referenced by policy tests; `new_events` itself no longer presents.
+    #[allow(dead_code)]
+    NewEvents,
+    /// After a single event, while later events of this iteration may still
+    /// be unprocessed.
+    HandleEventResult,
+    /// After every event of this iteration has been delivered.
+    AboutToWait,
+}
+
+/// A timer-due visible Full may present only in [`EventLoopPhase::AboutToWait`].
+/// `new_events` and mid-batch `handle_event_result` may arm `WaitUntil` but
+/// must not present before the rest of this iteration's window events.
+pub fn may_present_due_full(phase: EventLoopPhase) -> bool {
+    matches!(phase, EventLoopPhase::AboutToWait)
+}
+
+/// Interactive input that must still reach a Full pass. Pointer motion alone
+/// must not bypass the 16ms post-present floor: the pointer sitting over the
+/// window (or hover/tooltip) is not a reason to spin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractiveInput {
+    PointerButton,
+    Key,
+    Ime,
+    Scroll,
+    Touch,
+    CursorMove,
+    Other,
+}
+
+pub fn input_bypasses_present_throttle(kind: InteractiveInput) -> bool {
+    matches!(
+        kind,
+        InteractiveInput::PointerButton
+            | InteractiveInput::Key
+            | InteractiveInput::Ime
+            | InteractiveInput::Scroll
+            | InteractiveInput::Touch
+    )
+}
+
+#[allow(dead_code)] // kept for policy tests and the runnable copy in mistterm
 pub fn due_visible_action(already_painted_this_stack: bool) -> DueVisibleAction {
-    if already_painted_this_stack {
-        DueVisibleAction::Throttle
-    } else {
-        DueVisibleAction::RunFull
+    due_visible_action_detailed(already_painted_this_stack, None, None, false)
+}
+
+/// Decide whether a visible due-path Full should run.
+///
+/// `not_before` is the durable 16ms floor set when this window last presented.
+/// A delay-0 `UserEvent` in the next iteration must not bypass it, or an idle
+/// welcome becomes a permanent paint-rate loop.
+///
+/// `unconsumed_input_since_present` is the exception: if a click or key
+/// arrived after that present (same iteration, or after a previous
+/// iteration's present that has not yet been consumed), still run Full so
+/// the 16ms throttle does not drop that input. Motion-only events do not
+/// set this flag.
+pub fn due_visible_action_detailed(
+    already_painted_this_iteration: bool,
+    not_before: Option<Instant>,
+    now: Option<Instant>,
+    unconsumed_input_since_present: bool,
+) -> DueVisibleAction {
+    if unconsumed_input_since_present {
+        return DueVisibleAction::RunFull;
     }
+    if already_painted_this_iteration {
+        return DueVisibleAction::Throttle;
+    }
+    if let (Some(not_before), Some(now)) = (not_before, now) {
+        if now < not_before {
+            return DueVisibleAction::Throttle;
+        }
+    }
+    DueVisibleAction::RunFull
 }
 
 /// After a visible window was just presented, do not honor a delay-0
@@ -143,29 +232,6 @@ pub fn control_flow_from_next_wake(next: Option<Instant>) -> ControlFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A winit `ApplicationHandler` callback in one event-loop iteration, used
-    /// only to pin where a timer-due visible Full may present.
-    ///
-    /// winit order: `new_events` → this iteration's `WindowEvent`s / `UserEvent`s
-    /// → `about_to_wait`. There is no compositor in these unit tests; the
-    /// production call sits in `WinitAppWrapper::about_to_wait` in `run.rs`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum EventLoopPhase {
-        /// Start of the iteration, before this iteration's clicks, keys, and
-        /// any `RedrawRequested` have been delivered into pending input.
-        NewEvents,
-        /// After every event of this iteration has been delivered.
-        AboutToWait,
-    }
-
-    /// A timer-due visible Full must not run in [`EventLoopPhase::NewEvents`]:
-    /// a `ResumeTimeReached` wake would present without this iteration's
-    /// already-queued input, and `handle_event_result` would then throttle
-    /// the follow-up wake so the click or key is eaten.
-    fn may_present_due_full(phase: EventLoopPhase) -> bool {
-        matches!(phase, EventLoopPhase::AboutToWait)
-    }
 
     #[test]
     fn max_delay_means_no_request() {
@@ -287,15 +353,73 @@ mod tests {
     #[test]
     fn due_full_must_not_run_in_new_events() {
         // Encodes the winit iteration order without a compositor:
-        // new_events is first, about_to_wait is after WindowEvents.
-        // The due Full belongs only in the later phase.
-        let phases = [EventLoopPhase::NewEvents, EventLoopPhase::AboutToWait];
+        // new_events is first, then mid-batch handle_event_result, then
+        // about_to_wait after WindowEvents. The due Full belongs only in
+        // the later phase — not in handle_event_result, where a delay-0
+        // UserEvent would present before remaining clicks and keys.
+        let phases = [
+            EventLoopPhase::NewEvents,
+            EventLoopPhase::HandleEventResult,
+            EventLoopPhase::AboutToWait,
+        ];
         assert!(!may_present_due_full(EventLoopPhase::NewEvents));
+        assert!(!may_present_due_full(EventLoopPhase::HandleEventResult));
         assert!(may_present_due_full(EventLoopPhase::AboutToWait));
         assert_eq!(
             phases.into_iter().find(|p| may_present_due_full(*p)),
             Some(EventLoopPhase::AboutToWait)
         );
+    }
+
+    #[test]
+    fn delay_zero_user_event_after_a_present_does_not_bypass_the_throttle() {
+        // Next iteration: just_painted is empty, but the 16ms floor from
+        // the previous present must still hold, even if UserEvent.when is
+        // already past. Otherwise delay-0 outstanding=1 becomes a paint-rate
+        // loop. A later click/key (unconsumed input) may still present.
+        let now = Instant::now();
+        let not_before = visible_redraw_deadline(now);
+        assert_eq!(
+            due_visible_action_detailed(false, Some(not_before), Some(now), false),
+            DueVisibleAction::Throttle
+        );
+        assert_eq!(
+            due_visible_action_detailed(false, Some(not_before), Some(now), true),
+            DueVisibleAction::RunFull
+        );
+        assert_eq!(
+            due_visible_action_detailed(false, Some(not_before), Some(not_before), false),
+            DueVisibleAction::RunFull
+        );
+    }
+
+    #[test]
+    fn throttle_must_not_drop_input_that_arrived_after_a_present() {
+        // Same iteration: RedrawRequested (or an earlier mid-batch path)
+        // already presented; a later click/key is still in pending. The
+        // trailing about_to_wait Full must run despite the 16ms floor.
+        // A second Full without new input must not recurse on delay 0.
+        let now = Instant::now();
+        let not_before = visible_redraw_deadline(now);
+        assert_eq!(
+            due_visible_action_detailed(true, Some(not_before), Some(now), true),
+            DueVisibleAction::RunFull
+        );
+        assert_eq!(
+            due_visible_action_detailed(true, Some(not_before), Some(now), false),
+            DueVisibleAction::Throttle
+        );
+        assert!(input_bypasses_present_throttle(
+            InteractiveInput::PointerButton
+        ));
+        assert!(input_bypasses_present_throttle(InteractiveInput::Key));
+        assert!(input_bypasses_present_throttle(InteractiveInput::Ime));
+        assert!(input_bypasses_present_throttle(InteractiveInput::Scroll));
+        assert!(input_bypasses_present_throttle(InteractiveInput::Touch));
+        assert!(!input_bypasses_present_throttle(
+            InteractiveInput::CursorMove
+        ));
+        assert!(!input_bypasses_present_throttle(InteractiveInput::Other));
     }
 
     #[test]

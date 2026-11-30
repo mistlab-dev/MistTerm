@@ -56,21 +56,34 @@ expose, or a surface commit).
   `RedrawRequested`. That is the path that stays dark when Wayland holds a
   frame callback (`frame_callback_state == Requested` → winit returns
   `None` instead of `RedrawRequested`).
-- That due-path Full must not run from `WinitAppWrapper::new_events`.
-  winit calls `new_events` at the *start* of an iteration, before this
-  iteration's `WindowEvent`s. A `ResumeTimeReached` wake that presents
-  there paints without the clicks and keys already queued for this
-  iteration; `handle_event_result` then throttles the follow-up wake, so
-  the input is eaten. `new_events` may still log `ResumeTimeReached`.
-  `WinitAppWrapper::about_to_wait` (which upstream left as the default
-  no-op) is where `check_redraw_requests` runs, after those events have
-  been delivered into pending input. `EframeWinitApplication::about_to_wait`
-  already forwarded to the wrapper; the wrapper now implements it.
+- That due-path Full must not run from `WinitAppWrapper::new_events` *or*
+  from `handle_event_result` mid-batch. winit calls `new_events` at the
+  *start* of an iteration, then delivers this iteration's `WindowEvent`s
+  and `UserEvent`s (each of which ends in `handle_event_result`), then
+  `about_to_wait`. A due Full in `new_events` or mid-batch paints without
+  the clicks and keys still queued for this iteration.
+  `356ef84` moved the check out of `new_events`, but that was not enough:
+  `handle_event_result` still presented when a timer or
+  `UserEvent::RequestRepaint` was due, before remaining window events.
+  `new_events` may still log `ResumeTimeReached`. `handle_event_result`
+  may still arm `WaitUntil`. Only `WinitAppWrapper::about_to_wait` runs
+  the due-path Full, after those events have been delivered into pending
+  input. `EframeWinitApplication::about_to_wait` already forwarded to the
+  wrapper; the wrapper implements it.
 - A Full pass almost always ends with delay 0 (`request_repaint` sets
-  `outstanding = 1`). Running Full again in the same stack would recurse.
-  If this stack already presented the window, the next wake is delayed by
-  at least 16ms (`throttle_visible_repaint_at`). That is a throttle, not a
-  paint.
+  `outstanding = 1` and posts `UserEvent::RequestRepaint { when: now }`).
+  Running Full again in the same stack would recurse. After a present,
+  the next *self-wake* is delayed by at least 16ms
+  (`throttle_visible_repaint_at` / `windows_not_before`). That floor is
+  durable across iterations: the already-queued delay-0 `UserEvent` must
+  not `min()` it away and immediately Full again, or an idle welcome
+  becomes a permanent ~144 fps paint-rate loop (official 1.3.24 /
+  `3bba1c9` did not self-present on this path and did not spin). If this
+  iteration already presented and a click, key, IME, scroll, or touch
+  arrives after that present, `about_to_wait` still runs one trailing
+  Full so the throttle does not drop that pending input. Pointer motion
+  or the pointer merely sitting over the window does not bypass the
+  floor.
 - Hidden/minimized windows keep their delay and the 100ms throttle; they
   do not get a 16ms hot loop.
 
@@ -78,5 +91,7 @@ Do not treat a box already-paints result as proof this path is unused: some
 displays deliver `RedrawRequested` immediately and never need the timer-wake
 Full path. The unit tests in `repaint_schedule.rs` cover the withheld-redraw
 policy (due visible time runs Full; same-stack delay 0 is throttled; due Full
-must not run in `new_events` and must run after window events, in
-`about_to_wait`) without a compositor.
+must not run in `new_events` or mid-batch `handle_event_result` and must run
+after window events, in `about_to_wait`; a delay-0 UserEvent after a present
+does not bypass the 16ms floor; unconsumed click/key input after a present
+still gets a trailing Full) without a compositor.

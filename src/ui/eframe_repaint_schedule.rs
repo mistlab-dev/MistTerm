@@ -58,21 +58,60 @@ enum DueVisibleAction {
 }
 
 fn due_visible_action(already_painted_this_stack: bool) -> DueVisibleAction {
-    if already_painted_this_stack {
-        DueVisibleAction::Throttle
-    } else {
-        DueVisibleAction::RunFull
-    }
+    due_visible_action_detailed(already_painted_this_stack, None, None, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventLoopPhase {
     NewEvents,
+    HandleEventResult,
     AboutToWait,
 }
 
 fn may_present_due_full(phase: EventLoopPhase) -> bool {
     matches!(phase, EventLoopPhase::AboutToWait)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteractiveInput {
+    PointerButton,
+    Key,
+    Ime,
+    Scroll,
+    Touch,
+    CursorMove,
+    Other,
+}
+
+fn input_bypasses_present_throttle(kind: InteractiveInput) -> bool {
+    matches!(
+        kind,
+        InteractiveInput::PointerButton
+            | InteractiveInput::Key
+            | InteractiveInput::Ime
+            | InteractiveInput::Scroll
+            | InteractiveInput::Touch
+    )
+}
+
+fn due_visible_action_detailed(
+    already_painted_this_iteration: bool,
+    not_before: Option<Instant>,
+    now: Option<Instant>,
+    unconsumed_input_since_present: bool,
+) -> DueVisibleAction {
+    if unconsumed_input_since_present {
+        return DueVisibleAction::RunFull;
+    }
+    if already_painted_this_iteration {
+        return DueVisibleAction::Throttle;
+    }
+    if let (Some(not_before), Some(now)) = (not_before, now) {
+        if now < not_before {
+            return DueVisibleAction::Throttle;
+        }
+    }
+    DueVisibleAction::RunFull
 }
 
 fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
@@ -174,13 +213,61 @@ fn due_visible_timer_runs_full_unless_this_stack_already_presented() {
 
 #[test]
 fn due_full_must_not_run_in_new_events() {
-    let phases = [EventLoopPhase::NewEvents, EventLoopPhase::AboutToWait];
+    let phases = [
+        EventLoopPhase::NewEvents,
+        EventLoopPhase::HandleEventResult,
+        EventLoopPhase::AboutToWait,
+    ];
     assert!(!may_present_due_full(EventLoopPhase::NewEvents));
+    assert!(!may_present_due_full(EventLoopPhase::HandleEventResult));
     assert!(may_present_due_full(EventLoopPhase::AboutToWait));
     assert_eq!(
         phases.into_iter().find(|p| may_present_due_full(*p)),
         Some(EventLoopPhase::AboutToWait)
     );
+}
+
+#[test]
+fn delay_zero_user_event_after_a_present_does_not_bypass_the_throttle() {
+    let now = Instant::now();
+    let not_before = visible_redraw_deadline(now);
+    assert_eq!(
+        due_visible_action_detailed(false, Some(not_before), Some(now), false),
+        DueVisibleAction::Throttle
+    );
+    assert_eq!(
+        due_visible_action_detailed(false, Some(not_before), Some(now), true),
+        DueVisibleAction::RunFull
+    );
+    assert_eq!(
+        due_visible_action_detailed(false, Some(not_before), Some(not_before), false),
+        DueVisibleAction::RunFull
+    );
+}
+
+#[test]
+fn throttle_must_not_drop_input_that_arrived_after_a_present() {
+    let now = Instant::now();
+    let not_before = visible_redraw_deadline(now);
+    assert_eq!(
+        due_visible_action_detailed(true, Some(not_before), Some(now), true),
+        DueVisibleAction::RunFull
+    );
+    assert_eq!(
+        due_visible_action_detailed(true, Some(not_before), Some(now), false),
+        DueVisibleAction::Throttle
+    );
+    assert!(input_bypasses_present_throttle(
+        InteractiveInput::PointerButton
+    ));
+    assert!(input_bypasses_present_throttle(InteractiveInput::Key));
+    assert!(input_bypasses_present_throttle(InteractiveInput::Ime));
+    assert!(input_bypasses_present_throttle(InteractiveInput::Scroll));
+    assert!(input_bypasses_present_throttle(InteractiveInput::Touch));
+    assert!(!input_bypasses_present_throttle(
+        InteractiveInput::CursorMove
+    ));
+    assert!(!input_bypasses_present_throttle(InteractiveInput::Other));
 }
 
 #[test]
