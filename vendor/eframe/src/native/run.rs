@@ -16,10 +16,10 @@ use crate::{
     native::{
         event_loop_context,
         repaint_schedule::{
-            control_flow_from_next_wake, due_visible_action_detailed,
+            control_flow_from_next_wake, due_visible_wake,
             input_bypasses_present_throttle, may_present_due_full, overdue_pass_mode,
-            throttle_visible_repaint_at, visible_redraw_deadline, DueVisibleAction,
-            EventLoopPhase, InteractiveInput,
+            throttle_visible_repaint_at, visible_redraw_deadline, EventLoopPhase,
+            InteractiveInput,
         },
         winit_integration::{EventResult, PassMode, is_invisible_or_minimized},
     },
@@ -239,9 +239,10 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        // Arm WaitUntil only. A due Full here would run mid-batch, before
-        // remaining WindowEvents, and a delay-0 UserEvent would also undo
-        // the 16ms throttle.
+        // Arm WaitUntil and, if a shown frame is wanted, official
+        // request_redraw. A due Full here would run mid-batch, before
+        // remaining WindowEvents, and a delay-0 UserEvent must not undo
+        // the 16ms throttle (including by request_redraw).
         self.check_redraw_requests(event_loop, EventLoopPhase::HandleEventResult);
     }
 
@@ -256,6 +257,21 @@ impl<T: WinitApp> WinitAppWrapper<T> {
     fn note_window_input(&mut self, window_id: WindowId, event: &winit::event::WindowEvent) {
         if input_bypasses_present_throttle(interactive_input_kind(event)) {
             self.windows_unconsumed_input.insert(window_id);
+        }
+    }
+
+    /// Official 1.3.24 wake: queue `RedrawRequested` and arm a short Full
+    /// fallback if the compositor does not deliver it. Must not be used to
+    /// bypass the 16ms post-present floor (see `due_visible_wake`).
+    fn request_window_redraw(&mut self, window_id: WindowId, now: Instant) {
+        if let Some(window) = self.winit_app.window(window_id) {
+            log::trace!("request_redraw for {window_id:?}");
+            window.request_redraw();
+            let deadline = visible_redraw_deadline(now);
+            self.windows_redraw_deadlines
+                .entry(window_id)
+                .and_modify(|t| *t = (*t).min(deadline))
+                .or_insert(deadline);
         }
     }
 
@@ -320,43 +336,55 @@ impl<T: WinitApp> WinitAppWrapper<T> {
             }
         }
 
-        // Visible windows whose repaint time is due: present now. Upstream
-        // (and 3bba1c9) only called request_redraw() and waited for
-        // RedrawRequested; that never arrives while a Wayland frame
-        // callback is in flight. Hidden/minimized windows keep the
-        // existing 100ms Full path below.
+        // Visible windows whose repaint time is due. Official 1.3.24 always
+        // called request_redraw() here and painted on RedrawRequested — the
+        // path that still self-wakes the first-screen prompt on the product
+        // display. 1fd7466 only self-presented from about_to_wait and never
+        // requested a redraw, so that official wake was lost.
+        //
+        // Mid-batch / new_events: request_redraw only (X11 delivers
+        // RedrawRequested later in this same iteration). about_to_wait:
+        // Full-present as a fallback if RedrawRequested was withheld.
+        // Hidden/minimized windows keep the existing 100ms Full path below.
         for window_id in &visible_due_ids {
-            let action = if allow_present {
-                due_visible_action_detailed(
-                    self.windows_just_painted.contains(window_id),
-                    self.windows_not_before.get(window_id).copied(),
-                    Some(Instant::now()),
-                    self.windows_unconsumed_input.contains(window_id),
-                )
+            let wake = due_visible_wake(
+                phase,
+                self.windows_just_painted.contains(window_id),
+                self.windows_not_before.get(window_id).copied(),
+                Some(Instant::now()),
+                self.windows_unconsumed_input.contains(window_id),
+            );
+            if wake.request_redraw {
+                self.request_window_redraw(*window_id, Instant::now());
+            }
+            if wake.present_full {
+                self.mark_presented(*window_id);
+                log::trace!("repaint time is due for {window_id:?}: running Full");
+                let event_result =
+                    self.winit_app
+                        .run_ui_and_paint(event_loop, *window_id, PassMode::Full);
+                self.handle_event_result(event_loop, event_result);
+            } else if wake.request_redraw {
+                // Keep the instant due so about_to_wait can Full-present
+                // in this same iteration if RedrawRequested is withheld.
+                // The 16ms clamp below is skipped when this is a trailing
+                // key; a delay-0 UserEvent past the floor is already due.
+                let due_at = Instant::now();
+                self.windows_next_repaint_times
+                    .entry(*window_id)
+                    .and_modify(|t| *t = due_at)
+                    .or_insert(due_at);
             } else {
-                DueVisibleAction::Throttle
-            };
-            match action {
-                DueVisibleAction::Throttle => {
-                    let floor = self
-                        .windows_not_before
-                        .get(window_id)
-                        .copied()
-                        .unwrap_or_else(|| throttle_visible_repaint_at(now, Instant::now()));
-                    let not_before = throttle_visible_repaint_at(floor, Instant::now());
-                    self.windows_next_repaint_times
-                        .entry(*window_id)
-                        .and_modify(|t| *t = not_before)
-                        .or_insert(not_before);
-                }
-                DueVisibleAction::RunFull => {
-                    self.mark_presented(*window_id);
-                    log::trace!("repaint time is due for {window_id:?}: running Full");
-                    let event_result =
-                        self.winit_app
-                            .run_ui_and_paint(event_loop, *window_id, PassMode::Full);
-                    self.handle_event_result(event_loop, event_result);
-                }
+                let floor = self
+                    .windows_not_before
+                    .get(window_id)
+                    .copied()
+                    .unwrap_or_else(|| throttle_visible_repaint_at(now, Instant::now()));
+                let not_before = throttle_visible_repaint_at(floor, Instant::now());
+                self.windows_next_repaint_times
+                    .entry(*window_id)
+                    .and_modify(|t| *t = not_before)
+                    .or_insert(not_before);
             }
         }
 
@@ -581,16 +609,14 @@ impl<T: WinitApp> ApplicationHandler<UserEvent> for WinitAppWrapper<T> {
         });
     }
 
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         if let winit::event::StartCause::ResumeTimeReached { .. } = cause {
             log::trace!("Woke up to check next_repaint_time");
         }
-        // Do not run a due Full here. winit delivers this iteration's
-        // WindowEvents (clicks, keys, RedrawRequested) *after* new_events.
-        // A ResumeTimeReached wake that presents first would paint without
-        // that pending input; handle_event_result would then throttle the
-        // follow-up wake and the click or key would be eaten. The due-path
-        // Full runs in about_to_wait instead.
+        // May request_redraw for a due visible window (official wake) so
+        // X11 can dispatch RedrawRequested later in this iteration. Must
+        // not Full-present here: WindowEvents are still queued.
+        self.check_redraw_requests(event_loop, EventLoopPhase::NewEvents);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

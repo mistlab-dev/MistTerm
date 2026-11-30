@@ -87,11 +87,35 @@ expose, or a surface commit).
 - Hidden/minimized windows keep their delay and the 100ms throttle; they
   do not get a 16ms hot loop.
 
+`1fd7466` still did not call `Window::request_redraw()` on the due visible
+path. Official 1.3.24 (stock eframe 0.37) always does: a `UserEvent` after
+the Connected-time Full goes through `check_redraw_requests`, which queues
+`RedrawRequested`. On X11 that event is dispatched later in the same
+iteration (after user events, before `about_to_wait`), and that is the
+present path official still uses to paint the first-screen prompt on the
+product display. Without `request_redraw`, the due-path / trailing Full in
+`about_to_wait` either never runs or presents off `RedrawRequested`; on
+some displays that later frame is not shown (8s-dark pane, typing `x`
+changes no pixels, Enter later unfreezes via a real `RedrawRequested`).
+
+This head restores official `request_redraw` when a shown frame is wanted
+(`new_events` and mid-batch `handle_event_result`), without Full-presenting
+there. `about_to_wait` may still Full-present if `RedrawRequested` was
+withheld (Wayland frame callback in flight). It does not also queue
+`request_redraw`, which would Full again immediately on a display that
+delivers the event at once. The 16ms floor still suppresses both
+`request_redraw` and self-present after a present when there is no
+unconsumed click/key, so a delay-0 `UserEvent` cannot restart the ~144 fps
+welcome loop.
+
 Do not treat a box already-paints result as proof this path is unused: some
 displays deliver `RedrawRequested` immediately and never need the timer-wake
 Full path. The unit tests in `repaint_schedule.rs` cover the withheld-redraw
 policy (due visible time runs Full; same-stack delay 0 is throttled; due Full
 must not run in `new_events` or mid-batch `handle_event_result` and must run
 after window events, in `about_to_wait`; a delay-0 UserEvent after a present
-does not bypass the 16ms floor; unconsumed click/key input after a present
-still gets a trailing Full) without a compositor.
+does not bypass the 16ms floor, including by `request_redraw`; mid-batch and
+`new_events` request a redraw when a shown frame is wanted but do not
+present; `about_to_wait` may present but must not queue another redraw;
+unconsumed click/key input after a present still gets a trailing Full) without
+a compositor.

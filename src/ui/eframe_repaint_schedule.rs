@@ -114,6 +114,35 @@ fn due_visible_action_detailed(
     DueVisibleAction::RunFull
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DueVisibleWake {
+    request_redraw: bool,
+    present_full: bool,
+}
+
+fn due_visible_wake(
+    phase: EventLoopPhase,
+    already_painted_this_iteration: bool,
+    not_before: Option<Instant>,
+    now: Option<Instant>,
+    unconsumed_input_since_present: bool,
+) -> DueVisibleWake {
+    let want_shown_frame = matches!(
+        due_visible_action_detailed(
+            already_painted_this_iteration,
+            not_before,
+            now,
+            unconsumed_input_since_present,
+        ),
+        DueVisibleAction::RunFull
+    );
+    let may_present = may_present_due_full(phase);
+    DueVisibleWake {
+        request_redraw: want_shown_frame && !may_present,
+        present_full: want_shown_frame && may_present,
+    }
+}
+
 fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
     when.max(visible_redraw_deadline(now))
 }
@@ -283,4 +312,78 @@ fn delay_zero_after_a_present_is_throttled_to_the_fallback_interval() {
     );
     let later = now + Duration::from_millis(500);
     assert_eq!(throttle_visible_repaint_at(later, now), later);
+}
+
+#[test]
+fn mid_batch_due_path_requests_redraw_but_does_not_present() {
+    let now = Instant::now();
+    let floor_elapsed = Some(now);
+    for phase in [EventLoopPhase::NewEvents, EventLoopPhase::HandleEventResult] {
+        let wake = due_visible_wake(phase, false, floor_elapsed, Some(now), false);
+        assert!(
+            wake.request_redraw,
+            "{phase:?} should restore official request_redraw"
+        );
+        assert!(
+            !wake.present_full,
+            "{phase:?} must not Full-present before remaining events"
+        );
+    }
+    let about = due_visible_wake(
+        EventLoopPhase::AboutToWait,
+        false,
+        floor_elapsed,
+        Some(now),
+        false,
+    );
+    assert!(!about.request_redraw);
+    assert!(about.present_full);
+}
+
+#[test]
+fn delay_zero_user_event_inside_the_floor_does_not_request_redraw() {
+    let now = Instant::now();
+    let not_before = visible_redraw_deadline(now);
+    let wake = due_visible_wake(
+        EventLoopPhase::HandleEventResult,
+        false,
+        Some(not_before),
+        Some(now),
+        false,
+    );
+    assert!(!wake.request_redraw);
+    assert!(!wake.present_full);
+    let key = due_visible_wake(
+        EventLoopPhase::HandleEventResult,
+        false,
+        Some(not_before),
+        Some(now),
+        true,
+    );
+    assert!(key.request_redraw);
+    assert!(!key.present_full);
+    let key_about = due_visible_wake(
+        EventLoopPhase::AboutToWait,
+        false,
+        Some(not_before),
+        Some(now),
+        true,
+    );
+    assert!(!key_about.request_redraw);
+    assert!(key_about.present_full);
+}
+
+#[test]
+fn already_presented_this_iteration_does_not_request_redraw_without_input() {
+    let now = Instant::now();
+    let not_before = visible_redraw_deadline(now);
+    let wake = due_visible_wake(
+        EventLoopPhase::HandleEventResult,
+        true,
+        Some(not_before),
+        Some(now),
+        false,
+    );
+    assert!(!wake.request_redraw);
+    assert!(!wake.present_full);
 }

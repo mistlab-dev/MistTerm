@@ -30,8 +30,9 @@ pub const VISIBLE_REDRAW_FALLBACK: Duration = Duration::from_millis(16);
 pub enum ScheduledWake {
     Wait,
     CloseRequested,
-    /// The run loop will `request_redraw` when this instant is due, and arm a
-    /// visible-window Full fallback if `RedrawRequested` still does not arrive.
+    /// The run loop will `request_redraw` when this instant is due (the official
+    /// 1.3.24 wake), and may Full-present from `about_to_wait` if
+    /// `RedrawRequested` still does not arrive.
     RepaintAt(Instant),
 }
 
@@ -213,6 +214,60 @@ pub fn due_visible_action_detailed(
         }
     }
     DueVisibleAction::RunFull
+}
+
+/// Whether to restore official `Window::request_redraw()` and/or run a
+/// due-path Full present for a visible window whose next-repaint instant is due.
+///
+/// Official 1.3.24 (stock eframe 0.37) always called `request_redraw()` when
+/// a visible window was due, then painted on the resulting `RedrawRequested`.
+/// On X11 that event is dispatched later in the *same* iteration as a
+/// `UserEvent` (after user events, before `about_to_wait`). 1fd7466 stopped
+/// calling `request_redraw` on the due path and only self-presented from
+/// `about_to_wait`. A present that is not on `RedrawRequested` is not shown
+/// on some displays, and without `request_redraw` the later wake official
+/// still gets never arrives — 8s-dark pane after the Connected-time Full,
+/// typing `x` also has no shown present.
+///
+/// Mid-batch and `new_events` must still *not* Full-present (this iteration's
+/// clicks and keys may not be in pending yet; a due Full there was also the
+/// 144 fps welcome loop). They must still `request_redraw` when a shown frame
+/// is wanted. `about_to_wait` may Full-present as a fallback if the
+/// compositor withholds `RedrawRequested` (Wayland `frame_callback_state ==
+/// Requested`). It must not *also* queue `request_redraw`, or the next
+/// iteration would Full again immediately on displays that deliver the event
+/// at once.
+///
+/// The 16ms floor still suppresses both actions after a present when there is
+/// no unconsumed click/key, so a delay-0 `UserEvent` cannot restart a
+/// paint-rate loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DueVisibleWake {
+    pub request_redraw: bool,
+    pub present_full: bool,
+}
+
+pub fn due_visible_wake(
+    phase: EventLoopPhase,
+    already_painted_this_iteration: bool,
+    not_before: Option<Instant>,
+    now: Option<Instant>,
+    unconsumed_input_since_present: bool,
+) -> DueVisibleWake {
+    let want_shown_frame = matches!(
+        due_visible_action_detailed(
+            already_painted_this_iteration,
+            not_before,
+            now,
+            unconsumed_input_since_present,
+        ),
+        DueVisibleAction::RunFull
+    );
+    let may_present = may_present_due_full(phase);
+    DueVisibleWake {
+        request_redraw: want_shown_frame && !may_present,
+        present_full: want_shown_frame && may_present,
+    }
 }
 
 /// After a visible window was just presented, do not honor a delay-0
@@ -435,5 +490,93 @@ mod tests {
         );
         let later = now + Duration::from_millis(500);
         assert_eq!(throttle_visible_repaint_at(later, now), later);
+    }
+
+    #[test]
+    fn mid_batch_due_path_requests_redraw_but_does_not_present() {
+        // Prompt-arrival UserEvent after the Connected-time Full (16ms floor
+        // already elapsed): restore official request_redraw so X11 can emit
+        // RedrawRequested later in this iteration. Do not Full mid-batch or
+        // in new_events.
+        let now = Instant::now();
+        let floor_elapsed = Some(now);
+        for phase in [EventLoopPhase::NewEvents, EventLoopPhase::HandleEventResult] {
+            let wake = due_visible_wake(phase, false, floor_elapsed, Some(now), false);
+            assert!(
+                wake.request_redraw,
+                "{phase:?} should restore official request_redraw"
+            );
+            assert!(
+                !wake.present_full,
+                "{phase:?} must not Full-present before remaining events"
+            );
+        }
+        let about = due_visible_wake(
+            EventLoopPhase::AboutToWait,
+            false,
+            floor_elapsed,
+            Some(now),
+            false,
+        );
+        // Fallback present only; do not queue another request_redraw here or
+        // the next iteration would Full immediately on a display that
+        // delivers RedrawRequested at once (~144 fps).
+        assert!(!about.request_redraw);
+        assert!(about.present_full);
+    }
+
+    #[test]
+    fn delay_zero_user_event_inside_the_floor_does_not_request_redraw() {
+        // Same 16ms floor as due Full: a delay-0 UserEvent right after a
+        // present must not request_redraw, or welcome input-dead 144 fps
+        // comes back on displays that deliver RedrawRequested immediately.
+        let now = Instant::now();
+        let not_before = visible_redraw_deadline(now);
+        let wake = due_visible_wake(
+            EventLoopPhase::HandleEventResult,
+            false,
+            Some(not_before),
+            Some(now),
+            false,
+        );
+        assert!(!wake.request_redraw);
+        assert!(!wake.present_full);
+        // A real key still arms official request_redraw mid-batch, but does
+        // not Full-present there.
+        let key = due_visible_wake(
+            EventLoopPhase::HandleEventResult,
+            false,
+            Some(not_before),
+            Some(now),
+            true,
+        );
+        assert!(key.request_redraw);
+        assert!(!key.present_full);
+        let key_about = due_visible_wake(
+            EventLoopPhase::AboutToWait,
+            false,
+            Some(not_before),
+            Some(now),
+            true,
+        );
+        assert!(!key_about.request_redraw);
+        assert!(key_about.present_full);
+    }
+
+    #[test]
+    fn already_presented_this_iteration_does_not_request_redraw_without_input() {
+        // RedrawRequested already ran Full in this iteration. A delay-0
+        // follow-up must not queue another redraw.
+        let now = Instant::now();
+        let not_before = visible_redraw_deadline(now);
+        let wake = due_visible_wake(
+            EventLoopPhase::HandleEventResult,
+            true,
+            Some(not_before),
+            Some(now),
+            false,
+        );
+        assert!(!wake.request_redraw);
+        assert!(!wake.present_full);
     }
 }
