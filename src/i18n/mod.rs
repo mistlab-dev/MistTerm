@@ -129,7 +129,7 @@ pub fn credential_category(ctx: &egui::Context, c: CredentialCategory) -> &'stat
         CredentialCategory::Server => tr(ctx, "Server account", "服务器账号"),
         CredentialCategory::Database => tr(ctx, "Database", "数据库"),
         CredentialCategory::SshKey => tr(ctx, "SSH key", "SSH 密钥"),
-        CredentialCategory::Api => tr(ctx, "API / token", "API / 令牌"),
+        CredentialCategory::Api => tr(ctx, "API", "接口"),
         CredentialCategory::Other => tr(ctx, "Other", "其他"),
     }
 }
@@ -138,7 +138,7 @@ pub fn credential_auth_kind(ctx: &egui::Context, a: CredentialAuthKind) -> &'sta
     match a {
         CredentialAuthKind::Password => tr(ctx, "Password", "密码"),
         CredentialAuthKind::SshKey => tr(ctx, "SSH key", "SSH 密钥"),
-        CredentialAuthKind::Token => tr(ctx, "Token / API key", "令牌 / API Key"),
+        CredentialAuthKind::Token => tr(ctx, "Token / API key", "令牌"),
     }
 }
 
@@ -422,6 +422,30 @@ pub fn fragment_display_category(ctx: &egui::Context, frag: &crate::core::fragme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_credential_dropdown_copy_is_language_consistent() {
+        let ctx = egui::Context::default();
+        set_language(&ctx, UiLanguage::Zh);
+        assert_eq!(credential_category(&ctx, CredentialCategory::Api), "接口");
+        assert_eq!(credential_auth_kind(&ctx, CredentialAuthKind::Token), "令牌");
+
+        set_language(&ctx, UiLanguage::En);
+        assert_eq!(credential_category(&ctx, CredentialCategory::Api), "API");
+        assert_eq!(
+            credential_auth_kind(&ctx, CredentialAuthKind::Token),
+            "Token / API key",
+        );
+        for label in [
+            credential_category(&ctx, CredentialCategory::Api),
+            credential_auth_kind(&ctx, CredentialAuthKind::Token),
+        ] {
+            assert!(
+                !label.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "English label must not contain CJK: {label}"
+            );
+        }
+    }
 
     #[test]
     fn localize_sftp_channel_and_readonly_zh() {
