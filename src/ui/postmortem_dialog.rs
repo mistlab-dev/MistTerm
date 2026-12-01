@@ -262,7 +262,6 @@ impl PostmortemDialog {
                 chrome::right_dock_header_divider(ui, theme);
 
                 if self.generating {
-                    ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr(
                             ctx,

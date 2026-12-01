@@ -905,13 +905,18 @@ mod tests {
         let theme = Theme::dark();
         let pad = theme.spacing_right_dock_pad_x();
         let margin = theme.right_dock_content_margin();
+        let pad_y = theme.spacing_right_dock_pad_y();
         assert!((margin.leftf() - pad).abs() < 0.01);
         assert!((margin.rightf() - pad).abs() < 0.01);
+        assert!((margin.topf() - pad_y).abs() < 0.01);
+        assert!((margin.bottomf() - pad_y).abs() < 0.01);
         let slot = egui::Rect::from_min_max(egui::pos2(100.0, 20.0), egui::pos2(400.0, 320.0));
         let inner = right_dock_slot_content_rect(slot, &theme);
         // Negative header-band outer margin is meant to recover this pad so
-        // the title fill reaches the shell's right edge (#531).
+        // the title fill reaches the shell's right edge (#531) and top (#540).
         assert!(((inner.max.x + pad) - slot.max.x).abs() < 0.01);
         assert!(((inner.min.x - pad) - slot.min.x).abs() < 0.01);
+        assert!(((inner.min.y - pad_y) - slot.min.y).abs() < 0.01);
+        assert!(((inner.max.y + pad_y) - slot.max.y).abs() < 0.01);
     }
 }

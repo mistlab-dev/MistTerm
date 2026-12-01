@@ -103,7 +103,8 @@ impl MistTermApp {
                         );
                         ui.add_space(theme.spacing_sm());
 
-                        let body_h = (ui.available_height() - theme.spacing_sm()).max(120.0);
+                        // #540：分栏贴对话框底，高度用满剩余空间，再由 flush_bottom 扣模态下边。
+                        let body_h = ui.available_height().max(120.0);
 
                         // #279 导航模式：左栏分类 + 右栏详情。
                         // 用 egui temp data 打标记，让 11 个 section 复用函数在导航模式下只渲染卡片内容。
@@ -175,7 +176,7 @@ impl MistTermApp {
 
         // #536：先抵消弹窗内容区 16px 外边，分栏底色铺到对话框内缘；栏内再统一 16px，
         // 避免左栏文字叠到约 36px、右栏卡片贴中缝。
-        crate::ui::chrome::show_split_manager_row(ui, theme, |ui| {
+        crate::ui::chrome::show_split_manager_row_flush_bottom(ui, theme, |ui| {
             let body_h = ui.available_height().max(120.0);
             let avail_w = ui.available_width();
             let div_w = theme.size_split_pane_divider_w();

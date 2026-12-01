@@ -3965,12 +3965,6 @@ impl SftpPanel {
         }
         crate::ui::chrome::right_dock_header_divider(ui, theme);
         ui.spacing_mut().item_spacing.y = prev_gap_y;
-        // #462：modern 文件面板标题带下面直接跟「上传/下载/对比目录」动作行，
-        // 这里再加 dock 通用的一整段 section gap 就会在「文件」与动作之间
-        // 出现一条明显空带。仅在需要绘制 SSH 门禁 / 不可用提示时才补间距。
-        if !theme.uses_modern_palette() {
-            ui.add_space(theme.spacing_dock_section_gap());
-        }
 
         let (ssh_ready, ssh_cta) = crate::ui::chrome::show_right_dock_ssh_gate(
             ui,
@@ -5313,33 +5307,47 @@ impl SftpPanel {
         // #462：两栏 + 中缝必须正好铺满 content_w。旧写法两栏各取
         // (content_w-gap)/2，窄中会留下半像素舍入缝，宽面板右侧还会多出
         // 一条细竖缝（右栏终点 < 面板右缘）。右栏吃掉全部剩余宽度。
-        let (left_w, right_w) = Self::flux_pane_widths(content_w, gap);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_w, panes_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(left_w);
-                    ui.push_id("sftp_flux_local", |ui| {
-                        self.paint_flux_local_pane(ui, ctx, theme, handle, panes_h);
-                    });
-                },
-            );
-            let (div, _) = ui.allocate_exact_size(egui::vec2(gap, panes_h), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(div, 0.0, theme.color_split_pane_divider());
-            ui.allocate_ui_with_layout(
-                egui::vec2(right_w, panes_h),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.set_width(right_w);
-                    ui.push_id("sftp_flux_remote", |ui| {
-                        self.paint_flux_remote_pane(ui, ctx, theme, handle, panes_h);
-                    });
-                },
-            );
-        });
+        // #540：侧栏内容区已有 16px 左右内边，分栏先扣掉再在栏内使用 16px，避免叠成 32px。
+        let dock_pad = theme.spacing_right_dock_pad_x() as i8;
+        crate::ui::layout_util::show_split_row_bleed(
+            ui,
+            egui::Margin {
+                left: dock_pad,
+                right: dock_pad,
+                top: 0,
+                bottom: 0,
+            },
+            |ui| {
+                let row_w = ui.available_width().max(content_w);
+                let (left_w, right_w) = Self::flux_pane_widths(row_w, gap);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, panes_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(left_w);
+                            ui.push_id("sftp_flux_local", |ui| {
+                                self.paint_flux_local_pane(ui, ctx, theme, handle, panes_h);
+                            });
+                        },
+                    );
+                    let (div, _) = ui.allocate_exact_size(egui::vec2(gap, panes_h), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(div, 0.0, theme.color_split_pane_divider());
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, panes_h),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(right_w);
+                            ui.push_id("sftp_flux_remote", |ui| {
+                                self.paint_flux_remote_pane(ui, ctx, theme, handle, panes_h);
+                            });
+                        },
+                    );
+                });
+            },
+        );
         self.paint_flux_prompts(ui, ctx, theme, handle);
     }
 

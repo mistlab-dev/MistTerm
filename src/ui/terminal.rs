@@ -5985,7 +5985,8 @@ impl TerminalView {
                 let frame_resp = egui::Frame::NONE
                     .fill(theme.bg_window_color())
                     .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(18.0 as i8, 14.0 as i8))
+                    // #540：左右原本已大于 16px，只把上下从 14 提到不少于 16。
+                    .inner_margin(egui::Margin::symmetric(18.0 as i8, 16.0 as i8))
                     .show(ui, |ui| {
                         // Frame 内再次钉死非 justify 的纵向布局，避免继承外层怪异 Layout。
                         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {

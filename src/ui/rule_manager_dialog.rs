@@ -543,7 +543,7 @@ impl RuleManagerDialog {
             let width = width.max(280.0);
             ui.set_width(width);
             // #283：规则 ID 收进详情，默认不占版面。
-            ui.add_space(theme.spacing_xs());
+            // #540：栏内已有 16px 上内边，这里不再额外加 2px。
             let mut enabled = self.enabled;
             if crate::ui::chrome::form_checkbox(
                 ui,
@@ -1222,45 +1222,53 @@ impl RuleManagerDialog {
             ))
             .size(theme.font_size_section_title()));
             ui.add_space(theme.spacing_xs());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                let list_w = inner_w * 0.34;
-                let detail_w = inner_w * 0.62;
-                let cmd_h = ui.available_height().max(160.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(list_w, cmd_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        crate::ui::layout_util::show_split_pane_content(ui, |ui| {
-                            self.paint_cmd_list(
-                                ui,
-                                theme,
-                                ctx,
-                                personal,
-                                engine,
-                                ui.available_width(),
-                            );
-                        });
-                    },
-                );
-                crate::ui::chrome::split_pane_divider(ui, theme, cmd_h);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(detail_w, cmd_h),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        crate::ui::layout_util::show_split_pane_content(ui, |ui| {
-                            self.paint_cmd_editor(
-                                ui,
-                                theme,
-                                ctx,
-                                personal,
-                                engine,
-                                ui.available_width(),
-                            );
-                        });
-                    },
-                );
-            });
+            // #540：卡片已有 16px 内边，分栏行先扣左右与底边，避免列表/保存再叠成 32px。
+            crate::ui::layout_util::show_split_row_bleed(
+                ui,
+                crate::ui::layout_util::split_pane_card_bleed_inset(),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let row_w = crate::ui::layout_util::finite_content_width(ui);
+                        let list_w = row_w * 0.34;
+                        let detail_w = (row_w - list_w - theme.size_split_pane_divider_w()).max(200.0);
+                        let cmd_h = ui.available_height().max(160.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(list_w, cmd_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+                                    self.paint_cmd_list(
+                                        ui,
+                                        theme,
+                                        ctx,
+                                        personal,
+                                        engine,
+                                        ui.available_width(),
+                                    );
+                                });
+                            },
+                        );
+                        crate::ui::chrome::split_pane_divider(ui, theme, cmd_h);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(detail_w, cmd_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+                                    self.paint_cmd_editor(
+                                        ui,
+                                        theme,
+                                        ctx,
+                                        personal,
+                                        engine,
+                                        ui.available_width(),
+                                    );
+                                });
+                            },
+                        );
+                    });
+                },
+            );
         });
         if !self.error.is_empty() {
             ui.add_space(theme.spacing_sm());
@@ -1530,7 +1538,7 @@ impl RuleManagerDialog {
             let width = width.max(280.0);
             ui.set_width(width);
             // #283：规则 ID 收进详情，默认不占版面。
-            ui.add_space(theme.spacing_xs());
+            // #540：栏内已有 16px 上内边，这里不再额外加 2px。
             crate::ui::chrome::form_field_label(
                 ui,
                 theme,
@@ -2335,7 +2343,7 @@ impl RuleManagerDialog {
             let width = width.max(280.0);
             ui.set_width(width);
             // #283：规则 ID 收进详情，默认不占版面。
-            ui.add_space(theme.spacing_xs());
+            // #540：栏内已有 16px 上内边，这里不再额外加 2px。
             let mut enabled = self.link_enabled;
             if crate::ui::chrome::form_checkbox(
                 ui,
@@ -2996,7 +3004,7 @@ fn rule_section_frame(theme: &Theme, fill: egui::Color32) -> egui::Frame {
     egui::Frame::NONE
         .fill(fill)
         .corner_radius(theme.radius_search_input())
-        .inner_margin(egui::Margin::symmetric(theme.spacing_sm() as i8, theme.spacing_sm() as i8))
+        .inner_margin(crate::ui::layout_util::content_inset_margin())
 }
 
 /// #283：把简单/高级偏好落到表单缓冲。返回是否真的切了模式。

@@ -14,7 +14,8 @@ pub fn dock_close_icon_button(ui: &mut Ui, theme: &Theme, tooltip: &str) -> Resp
 }
 
 
-/// 右 dock 标题行与正文之间的分隔(modern：留白 + 极淡发丝线)
+/// 右 dock 标题行与正文之间的分隔(modern：留白 + 极淡发丝线)。
+/// #540：分隔线后再留 16px，作为侧栏内容区上内边；调用方不要再叠一段 section gap。
 pub fn right_dock_header_divider(ui: &mut Ui, theme: &Theme) {
     let bleed = theme.spacing_right_dock_pad_x();
     let w = ui.available_width().max(1.0);
@@ -27,19 +28,18 @@ pub fn right_dock_header_divider(ui: &mut Ui, theme: &Theme) {
             theme.snap_y_to_pixel(ui.ctx(), rect.center().y),
             egui::Stroke::new(hairline, theme.color_panel_header_divider()),
         );
-        return;
+    } else {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+        ui.painter().hline(
+            (rect.min.x - bleed)..=(rect.max.x + bleed),
+            theme.snap_y_to_pixel(ui.ctx(), rect.center().y),
+            egui::Stroke::new(
+                theme.hairline_width(ui.ctx()),
+                theme.color_dock_header_divider(),
+            ),
+        );
     }
-    let bleed = theme.spacing_right_dock_pad_x();
-    let w = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
-    ui.painter().hline(
-        (rect.min.x - bleed)..=(rect.max.x + bleed),
-        theme.snap_y_to_pixel(ui.ctx(), rect.center().y),
-        egui::Stroke::new(
-            theme.hairline_width(ui.ctx()),
-            theme.color_dock_header_divider(),
-        ),
-    );
+    ui.add_space(crate::ui::layout_util::CONTENT_INSET);
 }
 
 

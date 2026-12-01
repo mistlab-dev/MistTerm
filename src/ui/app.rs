@@ -8508,7 +8508,6 @@ impl MistTermApp {
         });
         crate::ui::chrome::right_dock_header_divider(ui, theme);
         ui.spacing_mut().item_spacing.y = prev_gap_y;
-        ui.add_space(theme.spacing_dock_section_gap());
 
         // 这里必须用 `form_singleline_field`(有框)且不要走 `panel_search_row/search_field`：
         // 后两者会引入额外外边距或行高壳层，导致「命令片段」顶部节奏与 SFTP 不一致。

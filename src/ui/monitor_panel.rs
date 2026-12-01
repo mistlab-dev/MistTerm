@@ -584,7 +584,6 @@ impl MonitorPanel {
                         });
                     crate::ui::chrome::right_dock_header_divider(ui, theme);
                     ui.spacing_mut().item_spacing.y = prev_gap_y;
-                    ui.add_space(theme.spacing_dock_section_gap());
 
                     let scroll_h = ui.available_height().max(120.0);
                     let prev_extreme = ui.visuals().extreme_bg_color;

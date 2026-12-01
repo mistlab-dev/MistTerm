@@ -315,7 +315,6 @@ impl PortForwardPanel {
         }
         crate::ui::chrome::right_dock_header_divider(ui, theme);
         ui.spacing_mut().item_spacing.y = prev_gap;
-        ui.add_space(theme.spacing_dock_section_gap());
 
         let (ssh_ready, ssh_cta) = crate::ui::chrome::show_right_dock_ssh_gate(
             ui,

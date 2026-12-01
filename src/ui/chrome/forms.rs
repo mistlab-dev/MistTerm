@@ -77,13 +77,12 @@ pub fn settings_row_divider(_ui: &mut Ui, _theme: &Theme) {}
 pub fn settings_elevated_card(ui: &mut Ui, theme: &Theme, body: impl FnOnce(&mut Ui)) {
     let outer_w = crate::ui::layout_util::set_width_to_available(ui);
     ui.set_min_width(outer_w);
-    let pad_x = theme.spacing_search_input_x().max(14.0);
-    let pad_y = theme.spacing_sm().max(10.0);
+    let pad = crate::ui::layout_util::CONTENT_INSET;
     egui::Frame::NONE
         .fill(theme.color_elevated_card_fill())
         .stroke(egui::Stroke::NONE)
         .corner_radius(theme.radius_panel())
-        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
+        .inner_margin(egui::Margin::same(pad as i8))
         .show(ui, |ui| {
             let inner_w = crate::ui::layout_util::set_width_to_available(ui);
             ui.set_min_width(inner_w);
