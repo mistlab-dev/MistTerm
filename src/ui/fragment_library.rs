@@ -584,6 +584,7 @@ impl FragmentLibraryState {
             .show(ctx, |ui| {
                 let lang = i18n::language(ctx);
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                 if crate::ui::chrome::modal_header(
                     ui,
                     theme,
@@ -1244,6 +1245,7 @@ impl FragmentLibraryState {
                             },
                         );
                     });
+                });
                 });
                 });
             });

@@ -82,6 +82,7 @@ impl SendSequenceDialog {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     if crate::ui::chrome::modal_header(
                         ui,
                         theme,
@@ -177,6 +178,7 @@ impl SendSequenceDialog {
                     .default_open(false)
                     .show(ui, |ui| {
                         paint_difference(ui, theme, ctx);
+                    });
                     });
                 });
             });

@@ -3404,6 +3404,7 @@ impl SftpPanel {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     if crate::ui::chrome::modal_header(
                         ui,
                         theme,
@@ -3456,6 +3457,7 @@ impl SftpPanel {
                             should_close = true;
                         }
                     });
+                    });
                 })
             });
         if let Some(inner) = resp {
@@ -3504,6 +3506,7 @@ impl SftpPanel {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     if crate::ui::chrome::modal_header(
                         ui,
                         theme,
@@ -3555,6 +3558,7 @@ impl SftpPanel {
                         {
                             should_close = true;
                         }
+                    });
                     });
                 })
             });
@@ -3613,6 +3617,7 @@ impl SftpPanel {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     if crate::ui::chrome::modal_header(
                         ui,
                         theme,
@@ -3682,6 +3687,7 @@ impl SftpPanel {
                         {
                             should_close = true;
                         }
+                    });
                     });
                 })
             });
@@ -3898,7 +3904,9 @@ impl SftpPanel {
             &geom,
             layout_util::SidePanelProfile::Standard,
             |ui, body_w| {
-                self.show_content(ui, ctx, theme, terminal, audit, close_panel, body_w);
+                crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
+                    self.show_content(ui, ctx, theme, terminal, audit, close_panel, body_w);
+                });
             },
         );
     }

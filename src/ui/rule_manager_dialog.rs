@@ -199,6 +199,7 @@ impl RuleManagerDialog {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    crate::ui::layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     if crate::ui::chrome::modal_header_with_help(
                         ui,
                         theme,
@@ -288,6 +289,7 @@ impl RuleManagerDialog {
                             self.paint_command_checks(ui, theme, ctx, cmd_personal, cmd_engine, cmd_module_enabled, cmd_module_registry, app_settings);
                         }
                     }
+                    });
                 });
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

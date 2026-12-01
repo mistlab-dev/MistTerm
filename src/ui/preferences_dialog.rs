@@ -92,6 +92,7 @@ impl MistTermApp {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     layout_util::set_width_to_available(ui);
                     ui.vertical(|ui| {
                         Self::modal_header(
@@ -121,6 +122,7 @@ impl MistTermApp {
                                 &mut should_close,
                             );
                         });
+                    });
                     });
                 });
             });

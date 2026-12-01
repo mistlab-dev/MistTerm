@@ -18,9 +18,14 @@ pub const SPLIT_PANE_CONTENT_PAD_X: f32 = 16.0;
 pub const SPLIT_PANE_FIELD_TEXT_PAD_X: f32 = 12.0;
 
 const FIELD_TEXT_PAD_TEMP_ID: &str = "mistterm_split_pane_field_text_pad";
+const FIELD_TEXT_PAD_COUNT_ID: &str = "mistterm_split_pane_field_text_pad_count";
 
 fn field_text_pad_id() -> egui::Id {
     egui::Id::new(FIELD_TEXT_PAD_TEMP_ID)
+}
+
+fn field_text_pad_count_id() -> egui::Id {
+    egui::Id::new(FIELD_TEXT_PAD_COUNT_ID)
 }
 
 /// 栏内内容区的水平 inner margin（上下不加，以免改变原有纵向节奏）。
@@ -72,14 +77,35 @@ pub fn show_split_pane_content<R>(
 
 pub fn begin_split_pane_field_text_pad(ui: &egui::Ui) {
     ui.ctx().data_mut(|d| {
+        let count_id = field_text_pad_count_id();
+        let n = d.get_temp::<u32>(count_id).unwrap_or(0).saturating_add(1);
+        d.insert_temp(count_id, n);
         d.insert_temp(field_text_pad_id(), SPLIT_PANE_FIELD_TEXT_PAD_X);
     });
 }
 
 pub fn end_split_pane_field_text_pad(ui: &egui::Ui) {
     ui.ctx().data_mut(|d| {
-        let _ = d.remove_temp::<f32>(field_text_pad_id());
+        let count_id = field_text_pad_count_id();
+        let n = d.get_temp::<u32>(count_id).unwrap_or(0).saturating_sub(1);
+        if n == 0 {
+            let _ = d.remove_temp::<u32>(count_id);
+            let _ = d.remove_temp::<f32>(field_text_pad_id());
+        } else {
+            d.insert_temp(count_id, n);
+        }
     });
+}
+
+/// 在整个对话框/面板绘制期间启用框内 12px 文字间距（可与 [`show_split_pane_content`] 嵌套）。
+pub fn with_split_pane_field_text_pad<R>(
+    ui: &mut egui::Ui,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    begin_split_pane_field_text_pad(ui);
+    let out = add_contents(ui);
+    end_split_pane_field_text_pad(ui);
+    out
 }
 
 pub fn split_pane_field_text_pad_active(ui: &egui::Ui) -> bool {
@@ -167,6 +193,22 @@ mod tests {
             assert_eq!(form_field_text_pad_x(ui, 6.0), 12.0);
             end_split_pane_field_text_pad(ui);
             assert!(!split_pane_field_text_pad_active(ui));
+            assert_eq!(form_field_text_pad_x(ui, 6.0), 6.0);
+        });
+    }
+
+    #[test]
+    fn show_split_pane_content_and_dialog_scope_enable_12px_for_inputs_and_combos() {
+        egui::__run_test_ui(|ui| {
+            assert_eq!(form_field_text_pad_x(ui, 6.0), 6.0);
+            with_split_pane_field_text_pad(ui, |ui| {
+                assert_eq!(form_field_text_pad_x(ui, 6.0), 12.0);
+                show_split_pane_content(ui, |ui| {
+                    assert_eq!(form_field_text_pad_x(ui, 6.0), 12.0);
+                });
+                // inner show_split_pane_content must not clear the dialog-level flag
+                assert_eq!(form_field_text_pad_x(ui, 6.0), 12.0);
+            });
             assert_eq!(form_field_text_pad_x(ui, 6.0), 6.0);
         });
     }
