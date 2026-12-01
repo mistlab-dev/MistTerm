@@ -16,7 +16,7 @@ use crate::i18n::{self, UiLanguage};
 use crate::ui::chrome;
 use crate::ui::layout_util::{
     clamp_f32, finite_avail_minus, finite_content_width_inset, fragment_library_window_bounds,
-    modal_center_pos,
+    modal_center_pos, modal_confirm_size,
 };
 
 /// 片段库编辑器状态(不与 `FragmentStats` 强绑定便于表单编辑)
@@ -43,6 +43,62 @@ pub struct FragmentLibraryState {
     shortcut_error: String,
     /// `MISTTERM_GUI_AUTOMATION=1`：下一帧执行与点「保存」相同的逻辑
     gui_automation_save_requested: bool,
+    /// 上次加载或保存时的表单快照；与当前表单不同即视为有未保存更改。
+    baseline: FragmentFormSnapshot,
+    /// 有未保存更改时，等待三按钮提示确认后要继续的离开动作。
+    pending_leave: Option<PendingLeave>,
+}
+
+/// #535 锁定文案：对话框标题。
+const UNSAVED_CHANGES_TITLE_EN: &str = "Unsaved changes";
+const UNSAVED_CHANGES_TITLE_ZH: &str = "有未保存的更改";
+/// #535 锁定文案：对话框正文。
+const UNSAVED_CHANGES_BODY_EN: &str = "Do you want to save changes to this command snippet?";
+const UNSAVED_CHANGES_BODY_ZH: &str = "要保存对这条命令片段的更改吗？";
+/// #535 锁定文案：「不保存」按钮。
+const DONT_SAVE_EN: &str = "Don't Save";
+const DONT_SAVE_ZH: &str = "不保存";
+
+/// 离开当前编辑时要继续的动作（有未保存更改时先弹提示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingLeave {
+    Close,
+    SwitchTo(String),
+    New,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsavedPromptChoice {
+    Cancel,
+    DontSave,
+    Save,
+}
+
+/// 与编辑区「保存」同一条写入路径的结果。任何非 `Saved` 都不得继续关闭/切换/新建。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveFormResult {
+    Saved,
+    MissingTitleOrCategory,
+    ShortcutConflict,
+    MissingFragment,
+    WriteFailed,
+}
+
+impl SaveFormResult {
+    fn is_saved(self) -> bool {
+        matches!(self, Self::Saved)
+    }
+}
+
+/// 上次加载或保存时的表单快照，用于 dirty 检测。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FragmentFormSnapshot {
+    title: String,
+    command: String,
+    category: String,
+    tags: String,
+    variables: Vec<(String, String, String)>,
+    shortcut: Option<FragmentShortcut>,
 }
 
 impl FragmentLibraryState {
@@ -64,11 +120,13 @@ impl FragmentLibraryState {
         self.capturing_shortcut = false;
         self.form_shortcut = None;
         self.shortcut_error.clear();
+        self.remember_baseline();
     }
 
     /// `MISTTERM_GUI_AUTOMATION=1`：打开库并进入「新建」表单（标题下一帧聚焦）。
     pub(crate) fn open_new_for_gui_automation(&mut self) {
         self.open = true;
+        self.pending_leave = None;
         self.clear_form();
         self.focus_title_next_frame = true;
         self.status_msg.clear();
@@ -95,6 +153,7 @@ impl FragmentLibraryState {
     pub(crate) fn close_for_gui_automation(&mut self) {
         self.open = false;
         self.capturing_shortcut = false;
+        self.pending_leave = None;
     }
 
     fn load_from_fragment(&mut self, f: &FragmentStats, shortcuts: &FragmentShortcutStore) {
@@ -118,6 +177,7 @@ impl FragmentLibraryState {
         self.form_shortcut = shortcuts.get(&f.id).cloned();
         self.capturing_shortcut = false;
         self.shortcut_error.clear();
+        self.remember_baseline();
     }
 
     fn parse_tags(&self) -> Vec<String> {
@@ -126,6 +186,371 @@ impl FragmentLibraryState {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    fn form_snapshot(&self) -> FragmentFormSnapshot {
+        FragmentFormSnapshot {
+            title: self.form_title.clone(),
+            command: self.form_command.clone(),
+            category: self.form_category.clone(),
+            tags: self.form_tags.clone(),
+            variables: self.form_variables.clone(),
+            shortcut: self.form_shortcut.clone(),
+        }
+    }
+
+    fn remember_baseline(&mut self) {
+        self.baseline = self.form_snapshot();
+    }
+
+    fn has_unsaved_changes(&self) -> bool {
+        self.form_snapshot() != self.baseline
+    }
+
+    /// 若可直接离开返回 `true`；若需先弹出未保存提示则记下动作并返回 `false`。
+    fn request_leave(&mut self, action: PendingLeave) -> bool {
+        if self.pending_leave.is_some() {
+            return false;
+        }
+        if self.has_unsaved_changes() {
+            self.pending_leave = Some(action);
+            false
+        } else {
+            true
+        }
+    }
+
+    fn begin_new_form(&mut self, ctx: &egui::Context) {
+        self.clear_form();
+        self.focus_title_next_frame = true;
+        self.status_msg = i18n::tr(
+            ctx,
+            "New fragment: fill in title, category, and command on the right, then Save.",
+            "新建片段：请在右侧填写标题、分类与命令，再点「保存」",
+        )
+        .to_string();
+    }
+
+    fn load_fragment_by_id(
+        &mut self,
+        id: &str,
+        manager: &FragmentManager,
+        shortcuts: &FragmentShortcutStore,
+    ) {
+        if let Some(f) = manager.get_by_id(id).cloned() {
+            self.load_from_fragment(&f, shortcuts);
+        }
+    }
+
+    fn restore_baseline(&mut self) {
+        self.form_title = self.baseline.title.clone();
+        self.form_command = self.baseline.command.clone();
+        self.form_category = self.baseline.category.clone();
+        self.form_tags = self.baseline.tags.clone();
+        self.form_variables = self.baseline.variables.clone();
+        self.form_shortcut = self.baseline.shortcut.clone();
+        self.capturing_shortcut = false;
+        self.shortcut_error.clear();
+    }
+
+    fn discard_unsaved_and_leave(
+        &mut self,
+        action: PendingLeave,
+        ctx: &egui::Context,
+        manager: &FragmentManager,
+        shortcuts: &FragmentShortcutStore,
+    ) {
+        match action {
+            PendingLeave::Close => {
+                self.restore_baseline();
+                self.open = false;
+                self.capturing_shortcut = false;
+            }
+            PendingLeave::SwitchTo(id) => self.load_fragment_by_id(&id, manager, shortcuts),
+            PendingLeave::New => self.begin_new_form(ctx),
+        }
+    }
+
+    fn continue_leave_after_clean(
+        &mut self,
+        action: PendingLeave,
+        ctx: &egui::Context,
+        manager: &FragmentManager,
+        shortcuts: &FragmentShortcutStore,
+    ) {
+        match action {
+            PendingLeave::Close => {
+                self.open = false;
+                self.capturing_shortcut = false;
+            }
+            PendingLeave::SwitchTo(id) => self.load_fragment_by_id(&id, manager, shortcuts),
+            PendingLeave::New => self.begin_new_form(ctx),
+        }
+    }
+
+    /// 与编辑区「保存」相同的写入逻辑。
+    /// `persist_shortcuts` 为 `false` 时只更新内存中的快捷键，供单测避免写到本机配置。
+    /// 校验失败或落盘失败时：不继续离开动作，不把这次更改写进 `fragments.json`，
+    /// 内存中的片段/快捷键也回滚，避免「看起来已经写成空标题」。
+    fn try_save_current_form(
+        &mut self,
+        ctx: &egui::Context,
+        manager: &mut FragmentManager,
+        fragment_cfg_path: &PathBuf,
+        shortcuts: &mut FragmentShortcutStore,
+        persist_shortcuts: bool,
+    ) -> SaveFormResult {
+        let title = self.form_title.trim().to_string();
+        let category = self.form_category.trim().to_string();
+        // 与编辑区「保存」按钮的启用条件相同：标题或分类为空则失败，绝不写入。
+        if title.is_empty() || category.is_empty() {
+            self.status_msg =
+                i18n::tr(ctx, "Fill in title and category first", "先填写标题和分类").to_string();
+            return SaveFormResult::MissingTitleOrCategory;
+        }
+
+        let tags = self.parse_tags();
+        let variables: Vec<FragmentVariable> = self
+            .form_variables
+            .iter()
+            .filter(|(name, _, _)| !name.trim().is_empty())
+            .map(|(name, desc, default)| FragmentVariable {
+                name: name.trim().to_string(),
+                description: desc.clone(),
+                default_value: if default.is_empty() {
+                    None
+                } else {
+                    Some(default.clone())
+                },
+            })
+            .collect();
+
+        if let Some(sc) = &self.form_shortcut {
+            if let Err(err) = validate_shortcut(shortcuts, sc, self.editing_id.as_deref()) {
+                self.shortcut_error = shortcut_conflict_message(ctx, &err);
+                return SaveFormResult::ShortcutConflict;
+            }
+        }
+
+        let write_failed = || i18n::tr(ctx, "Failed to write file", "写入文件失败").to_string();
+
+        let was_existing = self.editing_id.is_some();
+        let result = if let Some(id) = self.editing_id.clone() {
+            let previous = manager.get_by_id(&id).cloned();
+            let prev_shortcut = shortcuts.get(&id).cloned();
+            let ok = manager.update_fragment_with_vars(
+                &id,
+                title,
+                self.form_command.clone(),
+                category,
+                tags,
+                variables,
+            );
+            if !ok {
+                return SaveFormResult::MissingFragment;
+            }
+            // 二次拦截：即使前面的校验被改坏，空标题也不得留在 manager 里更不得落盘。
+            if manager
+                .get_by_id(&id)
+                .is_some_and(|f| f.title.trim().is_empty() || f.category.trim().is_empty())
+            {
+                if let Some(prev) = previous {
+                    if let Some(slot) = manager.get_by_id_mut(&id) {
+                        *slot = prev;
+                    }
+                }
+                self.status_msg =
+                    i18n::tr(ctx, "Fill in title and category first", "先填写标题和分类")
+                        .to_string();
+                return SaveFormResult::MissingTitleOrCategory;
+            }
+            assign_form_shortcut(shortcuts, &id, self.form_shortcut.clone(), false);
+            if manager.save(fragment_cfg_path).is_ok() {
+                if persist_shortcuts {
+                    let _ = shortcuts.save();
+                }
+                SaveFormResult::Saved
+            } else {
+                if let Some(prev) = previous {
+                    if let Some(slot) = manager.get_by_id_mut(&id) {
+                        *slot = prev;
+                    }
+                }
+                assign_form_shortcut(shortcuts, &id, prev_shortcut, false);
+                self.status_msg = write_failed();
+                SaveFormResult::WriteFailed
+            }
+        } else {
+            let added = manager.add_fragment_with_all(
+                title,
+                self.form_command.clone(),
+                category,
+                tags,
+                variables,
+            );
+            let new_id = added.id.clone();
+            if manager
+                .get_by_id(&new_id)
+                .is_some_and(|f| f.title.trim().is_empty() || f.category.trim().is_empty())
+            {
+                manager.remove_fragment(&new_id);
+                self.status_msg =
+                    i18n::tr(ctx, "Fill in title and category first", "先填写标题和分类")
+                        .to_string();
+                return SaveFormResult::MissingTitleOrCategory;
+            }
+            assign_form_shortcut(shortcuts, &new_id, self.form_shortcut.clone(), false);
+            self.editing_id = Some(new_id.clone());
+            if manager.save(fragment_cfg_path).is_ok() {
+                if persist_shortcuts {
+                    let _ = shortcuts.save();
+                }
+                SaveFormResult::Saved
+            } else {
+                manager.remove_fragment(&new_id);
+                shortcuts.clear(&new_id);
+                self.editing_id = None;
+                self.status_msg = write_failed();
+                SaveFormResult::WriteFailed
+            }
+        };
+
+        if result.is_saved() {
+            self.status_msg = if was_existing {
+                i18n::tr(ctx, "Saved", "已保存").to_string()
+            } else {
+                i18n::tr(ctx, "Fragment added", "已添加片段").to_string()
+            };
+            self.remember_baseline();
+        }
+        result
+    }
+
+    fn apply_unsaved_prompt(
+        &mut self,
+        choice: UnsavedPromptChoice,
+        ctx: &egui::Context,
+        manager: &mut FragmentManager,
+        fragment_cfg_path: &PathBuf,
+        shortcuts: &mut FragmentShortcutStore,
+        persist_shortcuts: bool,
+    ) -> bool {
+        let Some(action) = self.pending_leave.take() else {
+            return false;
+        };
+        match choice {
+            UnsavedPromptChoice::Cancel => false,
+            UnsavedPromptChoice::DontSave => {
+                self.discard_unsaved_and_leave(action, ctx, manager, shortcuts);
+                false
+            }
+            UnsavedPromptChoice::Save => {
+                if self
+                    .try_save_current_form(
+                        ctx,
+                        manager,
+                        fragment_cfg_path,
+                        shortcuts,
+                        persist_shortcuts,
+                    )
+                    .is_saved()
+                {
+                    self.continue_leave_after_clean(action, ctx, manager, shortcuts);
+                    true
+                } else {
+                    // 保存失败必须留在库里走现有错误提示，不能沿用待处理的关闭/切换/新建。
+                    self.open = true;
+                    false
+                }
+            }
+        }
+    }
+
+    fn show_unsaved_changes_prompt(
+        &self,
+        ctx: &egui::Context,
+        theme: &crate::ui::theme::Theme,
+        allow_dismiss: bool,
+    ) -> Option<UnsavedPromptChoice> {
+        if self.pending_leave.is_none() {
+            return None;
+        }
+        let mut open = true;
+        let mut should_close = false;
+        let mut choice = None;
+        let mut modal_sz = modal_confirm_size(ctx);
+        modal_sz.x = modal_sz.x.max(440.0);
+        crate::ui::chrome::modal_window("fragment_library_unsaved_prompt", theme, ctx)
+            .open(&mut open)
+            .default_pos(modal_center_pos(ctx, modal_sz))
+            .movable(true)
+            .resizable(false)
+            .fixed_size(modal_sz)
+            .show(ctx, |ui| {
+                crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    if crate::ui::chrome::modal_header_title_only(
+                        ui,
+                        theme,
+                        i18n::tr(ctx, UNSAVED_CHANGES_TITLE_EN, UNSAVED_CHANGES_TITLE_ZH),
+                        crate::ui::chrome::modal_title_font_size(theme),
+                    ) {
+                        should_close = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(i18n::tr(
+                            ctx,
+                            UNSAVED_CHANGES_BODY_EN,
+                            UNSAVED_CHANGES_BODY_ZH,
+                        ))
+                        .size(theme.font_size_normal())
+                        .color(theme.color_body_text_muted()),
+                    );
+                    ui.add_space(theme.spacing_lg());
+                    crate::ui::chrome::modal_footer_actions(ui, theme, |ui, th| {
+                        // right-to-left：先加的主按钮在最右侧。
+                        if crate::ui::chrome::modal_primary_button(
+                            ui,
+                            th,
+                            i18n::tr(ctx, "Save", "保存"),
+                        )
+                        .clicked()
+                        {
+                            choice = Some(UnsavedPromptChoice::Save);
+                        }
+                        if crate::ui::chrome::modal_secondary_button(
+                            ui,
+                            th,
+                            i18n::tr(ctx, DONT_SAVE_EN, DONT_SAVE_ZH),
+                        )
+                        .clicked()
+                        {
+                            choice = Some(UnsavedPromptChoice::DontSave);
+                        }
+                        if crate::ui::chrome::modal_secondary_button(
+                            ui,
+                            th,
+                            i18n::tr(ctx, "Cancel", "取消"),
+                        )
+                        .clicked()
+                        {
+                            choice = Some(UnsavedPromptChoice::Cancel);
+                        }
+                    });
+                });
+            });
+
+        if allow_dismiss && choice.is_none() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+                should_close = true;
+            }
+            if !open || should_close {
+                choice = Some(UnsavedPromptChoice::Cancel);
+            }
+        }
+        choice
     }
 
     /// 显示窗口；`session_hint` 用于变量预览。返回是否写入了 `fragments.json`。
@@ -144,6 +569,7 @@ impl FragmentLibraryState {
             return false;
         }
 
+        let had_pending_leave = self.pending_leave.is_some();
         let mut win_open = self.open;
         let (lib_def, _) = fragment_library_window_bounds(ctx);
         let mut close_via_header = false;
@@ -151,6 +577,7 @@ impl FragmentLibraryState {
         crate::ui::chrome::modal_window("fragment_library_modal", theme, ctx)
             .id(egui::Id::unique("mistterm_fragment_library_window"))
             .open(&mut win_open)
+            .enabled(self.pending_leave.is_none())
             .default_pos(modal_center_pos(ctx, lib_sz))
             .resizable(false)
             .fixed_size(lib_sz)
@@ -182,14 +609,9 @@ impl FragmentLibraryState {
                         .on_hover_text(i18n::tr(ctx, "New fragment", "新建片段"))
                         .clicked()
                     {
-                        self.clear_form();
-                        self.focus_title_next_frame = true;
-                        self.status_msg = i18n::tr(
-                            ctx,
-                            "New fragment: fill in title, category, and command on the right, then Save.",
-                            "新建片段：请在右侧填写标题、分类与命令，再点「保存」",
-                        )
-                        .to_string();
+                        if self.request_leave(PendingLeave::New) {
+                            self.begin_new_form(ctx);
+                        }
                     }
                     ui.separator();
                     let search_w = finite_avail_minus(ui, 10.0, 160.0, 320.0);
@@ -403,8 +825,13 @@ impl FragmentLibraryState {
                                             .selectable_label(selected, label)
                                             .on_hover_text(&f.command)
                                             .clicked()
+                                            && !selected
                                         {
-                                            self.load_from_fragment(f, shortcuts);
+                                            if self.request_leave(PendingLeave::SwitchTo(
+                                                f.id.clone(),
+                                            )) {
+                                                self.load_from_fragment(f, shortcuts);
+                                            }
                                         }
                                     }
                                 }
@@ -763,88 +1190,18 @@ impl FragmentLibraryState {
                                     if self.gui_automation_save_requested {
                                         self.gui_automation_save_requested = false;
                                     }
-                                    if save_clicked && can_save {
-                                        let tags = self.parse_tags();
-                                        let variables: Vec<FragmentVariable> = self.form_variables
-                                            .iter()
-                                            .filter(|(name, _, _)| !name.trim().is_empty())
-                                            .map(|(name, desc, default)| {
-                                                FragmentVariable {
-                                                    name: name.trim().to_string(),
-                                                    description: desc.clone(),
-                                                    default_value: if default.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(default.clone())
-                                                    },
-                                                }
-                                            })
-                                            .collect();
-
-                                        let shortcut_ok = if let Some(sc) = &self.form_shortcut {
-                                            match validate_shortcut(
+                                    if save_clicked
+                                        && self
+                                            .try_save_current_form(
+                                                ctx,
+                                                manager,
+                                                fragment_cfg_path,
                                                 shortcuts,
-                                                sc,
-                                                self.editing_id.as_deref(),
-                                            ) {
-                                                Ok(()) => true,
-                                                Err(err) => {
-                                                    self.shortcut_error =
-                                                        shortcut_conflict_message(ctx, &err);
-                                                    false
-                                                }
-                                            }
-                                        } else {
-                                            true
-                                        };
-                                        if !shortcut_ok {
-                                            // 冲突时不保存片段本体
-                                        } else if let Some(id) = &self.editing_id {
-                                            let ok = manager.update_fragment_with_vars(
-                                                id,
-                                                self.form_title.trim().to_string(),
-                                                self.form_command.clone(),
-                                                self.form_category.trim().to_string(),
-                                                tags,
-                                                variables,
-                                            );
-                                            if ok {
-                                                persist_fragment_shortcut(
-                                                    shortcuts,
-                                                    id,
-                                                    self.form_shortcut.clone(),
-                                                );
-                                                if manager.save(fragment_cfg_path).is_ok() {
-                                                    self.status_msg =
-                                                        i18n::tr(ctx, "Saved", "已保存").to_string();
-                                                    saved = true;
-                                                } else {
-                                                    self.status_msg = i18n::tr(ctx, "Failed to write file", "写入文件失败")
-                                                        .to_string();
-                                                }
-                                            }
-                                        } else {
-                                            let added = manager.add_fragment_with_all(
-                                                self.form_title.trim().to_string(),
-                                                self.form_command.clone(),
-                                                self.form_category.trim().to_string(),
-                                                tags,
-                                                variables,
-                                            );
-                                            let new_id = added.id.clone();
-                                            persist_fragment_shortcut(
-                                                shortcuts,
-                                                &new_id,
-                                                self.form_shortcut.clone(),
-                                            );
-                                            self.editing_id = Some(new_id);
-                                            if manager.save(fragment_cfg_path).is_ok() {
-                                                self.status_msg =
-                                                    i18n::tr(ctx, "Fragment added", "已添加片段")
-                                                        .to_string();
-                                                saved = true;
-                                            }
-                                        }
+                                                true,
+                                            )
+                                            .is_saved()
+                                    {
+                                        saved = true;
                                     }
                                     if crate::ui::chrome::panel_action_icon_button(
                                         ui,
@@ -893,16 +1250,32 @@ impl FragmentLibraryState {
         if close_via_header {
             win_open = false;
         }
-        self.open = win_open;
+        if !win_open {
+            if self.request_leave(PendingLeave::Close) {
+                self.open = false;
+            } else {
+                // 有未保存更改：保持库打开，等提示框选择。
+                self.open = true;
+            }
+        } else {
+            self.open = true;
+        }
+
+        if let Some(choice) = self.show_unsaved_changes_prompt(ctx, theme, had_pending_leave) {
+            if self.apply_unsaved_prompt(choice, ctx, manager, fragment_cfg_path, shortcuts, true) {
+                saved = true;
+            }
+        }
 
         saved
     }
 }
 
-fn persist_fragment_shortcut(
+fn assign_form_shortcut(
     store: &mut FragmentShortcutStore,
     fragment_id: &str,
     shortcut: Option<FragmentShortcut>,
+    persist: bool,
 ) {
     match shortcut {
         Some(sc) => store.set(fragment_id.to_string(), sc),
@@ -910,7 +1283,9 @@ fn persist_fragment_shortcut(
             store.clear(fragment_id);
         }
     }
-    let _ = store.save();
+    if persist {
+        let _ = store.save();
+    }
 }
 
 fn shortcut_conflict_message(ctx: &egui::Context, err: &ShortcutConflict) -> String {
@@ -957,4 +1332,650 @@ fn poll_shortcut_capture(ctx: &egui::Context) -> Option<FragmentShortcut> {
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{self, Locale, UiLanguage};
+    use std::path::PathBuf;
+
+    fn ctx_lang(lang: UiLanguage) -> egui::Context {
+        let ctx = egui::Context::default();
+        i18n::set_language(&ctx, lang);
+        ctx
+    }
+
+    fn valid_shortcut() -> FragmentShortcut {
+        FragmentShortcut::new("Y", true, true, false, false).normalized()
+    }
+
+    fn seed_two_fragments() -> (FragmentManager, String, String) {
+        let mut manager = FragmentManager::new();
+        let a = manager
+            .add_fragment_with_all(
+                "Alpha".into(),
+                "echo a".into(),
+                "cat".into(),
+                vec!["t1".into()],
+                vec![],
+            )
+            .id
+            .clone();
+        let b = manager
+            .add_fragment_with_all("Beta".into(), "echo b".into(), "cat".into(), vec![], vec![])
+            .id
+            .clone();
+        (manager, a, b)
+    }
+
+    fn load_into(
+        state: &mut FragmentLibraryState,
+        manager: &FragmentManager,
+        shortcuts: &FragmentShortcutStore,
+        id: &str,
+    ) {
+        let frag = manager.get_by_id(id).expect("fragment").clone();
+        state.load_from_fragment(&frag, shortcuts);
+        state.open = true;
+    }
+
+    fn writable_path(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join("fragments.json")
+    }
+
+    fn unwritable_path(dir: &tempfile::TempDir) -> PathBuf {
+        // 把目录本身当作文件路径，写入应当失败。
+        dir.path().to_path_buf()
+    }
+
+    #[test]
+    fn unsaved_prompt_copy_is_locked_zh_and_en() {
+        let zh = Locale {
+            lang: UiLanguage::Zh,
+        };
+        assert_eq!(
+            zh.tr(UNSAVED_CHANGES_TITLE_EN, UNSAVED_CHANGES_TITLE_ZH),
+            "有未保存的更改"
+        );
+        assert_eq!(
+            zh.tr(UNSAVED_CHANGES_BODY_EN, UNSAVED_CHANGES_BODY_ZH),
+            "要保存对这条命令片段的更改吗？"
+        );
+        assert_eq!(zh.tr("Cancel", "取消"), "取消");
+        assert_eq!(zh.tr(DONT_SAVE_EN, DONT_SAVE_ZH), "不保存");
+        assert_eq!(zh.tr("Save", "保存"), "保存");
+
+        let en = Locale {
+            lang: UiLanguage::En,
+        };
+        assert_eq!(
+            en.tr(UNSAVED_CHANGES_TITLE_EN, UNSAVED_CHANGES_TITLE_ZH),
+            "Unsaved changes"
+        );
+        assert_eq!(
+            en.tr(UNSAVED_CHANGES_BODY_EN, UNSAVED_CHANGES_BODY_ZH),
+            "Do you want to save changes to this command snippet?"
+        );
+        assert_eq!(en.tr("Cancel", "取消"), "Cancel");
+        assert_eq!(en.tr(DONT_SAVE_EN, DONT_SAVE_ZH), "Don't Save");
+        assert_eq!(en.tr("Save", "保存"), "Save");
+
+        assert_eq!(UNSAVED_CHANGES_TITLE_ZH, "有未保存的更改");
+        assert_eq!(UNSAVED_CHANGES_TITLE_EN, "Unsaved changes");
+        assert_eq!(UNSAVED_CHANGES_BODY_ZH, "要保存对这条命令片段的更改吗？");
+        assert_eq!(
+            UNSAVED_CHANGES_BODY_EN,
+            "Do you want to save changes to this command snippet?"
+        );
+        assert_eq!(DONT_SAVE_ZH, "不保存");
+        assert_eq!(DONT_SAVE_EN, "Don't Save");
+    }
+
+    #[test]
+    fn empty_new_form_is_not_dirty() {
+        let state = FragmentLibraryState::new();
+        assert!(!state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+    }
+
+    #[test]
+    fn typing_on_new_form_is_dirty_and_clean_after_revert() {
+        let mut state = FragmentLibraryState::new();
+        state.form_title = "hello".into();
+        assert!(state.has_unsaved_changes());
+        state.form_title.clear();
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn loaded_fragment_is_clean_until_fields_change() {
+        let (manager, a, _) = seed_two_fragments();
+        let shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        assert!(!state.has_unsaved_changes());
+
+        state.form_title.push('!');
+        assert!(state.has_unsaved_changes());
+        state.form_title.pop();
+        assert!(!state.has_unsaved_changes());
+
+        state.form_command.push('!');
+        assert!(state.has_unsaved_changes());
+        state.form_command.pop();
+
+        state.form_category.push('!');
+        assert!(state.has_unsaved_changes());
+        state.form_category.pop();
+
+        state.form_tags.push_str(", extra");
+        assert!(state.has_unsaved_changes());
+        state.form_tags = "t1".into();
+        // load uses `tags.join(", ")` so baseline is "t1"
+        assert!(!state.has_unsaved_changes());
+
+        state
+            .form_variables
+            .push(("n".into(), "d".into(), "v".into()));
+        assert!(state.has_unsaved_changes());
+        state.form_variables.pop();
+        assert!(!state.has_unsaved_changes());
+
+        state.form_shortcut = Some(valid_shortcut());
+        assert!(state.has_unsaved_changes());
+        state.form_shortcut = None;
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn clean_form_leave_paths_do_not_prompt() {
+        let (manager, a, b) = seed_two_fragments();
+        let shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+
+        assert!(state.request_leave(PendingLeave::Close));
+        assert!(state.pending_leave.is_none());
+
+        assert!(state.request_leave(PendingLeave::SwitchTo(b.clone())));
+        assert!(state.pending_leave.is_none());
+
+        assert!(state.request_leave(PendingLeave::New));
+        assert!(state.pending_leave.is_none());
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn dirty_form_leave_paths_set_pending_and_do_not_proceed() {
+        let (manager, a, b) = seed_two_fragments();
+        let shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+
+        for action in [
+            PendingLeave::Close,
+            PendingLeave::SwitchTo(b.clone()),
+            PendingLeave::New,
+        ] {
+            state.pending_leave = None;
+            assert!(!state.request_leave(action.clone()));
+            assert_eq!(state.pending_leave, Some(action));
+            assert!(state.has_unsaved_changes());
+        }
+
+        // 已有提示时，不要被新的离开动作覆盖。
+        assert!(!state.request_leave(PendingLeave::Close));
+        assert_eq!(state.pending_leave, Some(PendingLeave::New));
+    }
+
+    #[test]
+    fn cancel_keeps_editing_and_discards_nothing() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Cancel,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert_eq!(state.form_title, "Changed");
+        assert!(state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+    }
+
+    #[test]
+    fn dont_save_on_close_discards_and_closes() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        state.form_shortcut = Some(valid_shortcut());
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::DontSave,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(!state.open);
+        assert_eq!(state.form_title, "Alpha");
+        assert!(state.form_shortcut.is_none());
+        assert!(!state.has_unsaved_changes());
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+        assert!(shortcuts.get(&a).is_none());
+    }
+
+    #[test]
+    fn dont_save_on_switch_loads_the_other_fragment() {
+        let ctx = ctx_lang(UiLanguage::En);
+        let (mut manager, a, b) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        assert!(!state.request_leave(PendingLeave::SwitchTo(b.clone())));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::DontSave,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert_eq!(state.editing_id.as_deref(), Some(b.as_str()));
+        assert_eq!(state.form_title, "Beta");
+        assert!(!state.has_unsaved_changes());
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+    }
+
+    #[test]
+    fn dont_save_on_new_clears_form() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        assert!(!state.request_leave(PendingLeave::New));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::DontSave,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert!(state.editing_id.is_none());
+        assert!(state.form_title.is_empty());
+        assert!(!state.has_unsaved_changes());
+        assert!(state.focus_title_next_frame);
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+    }
+
+    #[test]
+    fn save_success_then_close_persists_and_closes() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        state.form_shortcut = Some(valid_shortcut());
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = writable_path(&dir);
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &path,
+            &mut shortcuts,
+            false,
+        );
+        assert!(saved);
+        assert!(!state.open);
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Changed");
+        assert_eq!(shortcuts.get(&a), Some(&valid_shortcut()));
+        let reloaded = FragmentManager::load(&path).expect("reload");
+        assert_eq!(reloaded.get_by_id(&a).unwrap().title, "Changed");
+        assert_eq!(state.status_msg, "已保存");
+    }
+
+    #[test]
+    fn save_success_then_switch_persists_and_loads_other() {
+        let ctx = ctx_lang(UiLanguage::En);
+        let (mut manager, a, b) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_command = "echo changed".into();
+        assert!(!state.request_leave(PendingLeave::SwitchTo(b.clone())));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(saved);
+        assert!(state.open);
+        assert_eq!(manager.get_by_id(&a).unwrap().command, "echo changed");
+        assert_eq!(state.editing_id.as_deref(), Some(b.as_str()));
+        assert_eq!(state.form_title, "Beta");
+        assert!(!state.has_unsaved_changes());
+        assert_eq!(state.status_msg, "Saved");
+    }
+
+    #[test]
+    fn save_success_then_new_persists_and_starts_blank_form() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_category = "ops".into();
+        assert!(!state.request_leave(PendingLeave::New));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(saved);
+        assert!(state.open);
+        assert_eq!(manager.get_by_id(&a).unwrap().category, "ops");
+        assert!(state.editing_id.is_none());
+        assert!(state.form_title.is_empty());
+        assert!(!state.has_unsaved_changes());
+        assert!(state.focus_title_next_frame);
+    }
+
+    fn assert_not_written_empty_and_stays_open(
+        ctx: &egui::Context,
+        state: &mut FragmentLibraryState,
+        manager: &mut FragmentManager,
+        shortcuts: &mut FragmentShortcutStore,
+        id: &str,
+        original_title: &str,
+        original_category: &str,
+        path: &PathBuf,
+        expected_status: &str,
+    ) {
+        // 模拟界面里点了提示「保存」：即使上一拍误把库标成关闭，失败也必须重新打开。
+        state.open = false;
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            ctx,
+            manager,
+            path,
+            shortcuts,
+            false,
+        );
+        assert!(!saved, "empty/invalid save must not report success");
+        assert!(state.open, "library must stay open on save failure");
+        assert_eq!(manager.get_by_id(id).unwrap().title, original_title);
+        assert_eq!(manager.get_by_id(id).unwrap().category, original_category);
+        assert_eq!(state.status_msg, expected_status);
+        assert!(state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+        if path.is_file() {
+            let reloaded = FragmentManager::load(path).expect("reload saved file");
+            let loaded = reloaded.get_by_id(id).expect("id still present");
+            assert_eq!(
+                loaded.title, original_title,
+                "empty title must not be persisted"
+            );
+            assert_eq!(loaded.category, original_category);
+            assert!(!loaded.title.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn save_from_prompt_with_cleared_title_does_not_write_or_close() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        let dir = tempfile::tempdir().unwrap();
+        let path = writable_path(&dir);
+        manager.save(&path).expect("seed file");
+
+        state.form_title.clear();
+        assert!(state.has_unsaved_changes());
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        assert_not_written_empty_and_stays_open(
+            &ctx,
+            &mut state,
+            &mut manager,
+            &mut shortcuts,
+            &a,
+            "Alpha",
+            "cat",
+            &path,
+            "先填写标题和分类",
+        );
+        assert_eq!(state.form_title, "");
+        assert_eq!(
+            state.try_save_current_form(&ctx, &mut manager, &path, &mut shortcuts, false),
+            SaveFormResult::MissingTitleOrCategory,
+        );
+    }
+
+    #[test]
+    fn save_from_prompt_with_cleared_title_on_switch_or_new_stays() {
+        let ctx = ctx_lang(UiLanguage::En);
+        let (manager_src, a, b) = seed_two_fragments();
+        let dir = tempfile::tempdir().unwrap();
+        let path = writable_path(&dir);
+        for action in [PendingLeave::SwitchTo(b.clone()), PendingLeave::New] {
+            let mut manager = manager_src.clone();
+            manager.save(&path).expect("seed file");
+            let mut shortcuts = FragmentShortcutStore::default();
+            let mut state = FragmentLibraryState::new();
+            load_into(&mut state, &manager, &shortcuts, &a);
+            state.form_title.clear();
+            assert!(!state.request_leave(action));
+            assert_not_written_empty_and_stays_open(
+                &ctx,
+                &mut state,
+                &mut manager,
+                &mut shortcuts,
+                &a,
+                "Alpha",
+                "cat",
+                &path,
+                "Fill in title and category first",
+            );
+            assert_eq!(state.editing_id.as_deref(), Some(a.as_str()));
+        }
+    }
+
+    #[test]
+    fn save_from_prompt_with_cleared_category_does_not_write_or_close() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        let dir = tempfile::tempdir().unwrap();
+        let path = writable_path(&dir);
+        manager.save(&path).expect("seed file");
+
+        state.form_category.clear();
+        assert!(!state.request_leave(PendingLeave::Close));
+        assert_not_written_empty_and_stays_open(
+            &ctx,
+            &mut state,
+            &mut manager,
+            &mut shortcuts,
+            &a,
+            "Alpha",
+            "cat",
+            &path,
+            "先填写标题和分类",
+        );
+    }
+
+    #[test]
+    fn save_fails_on_empty_title_and_stays_in_library() {
+        // 保留原用例名，覆盖「清空标题后从提示点保存」。
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title.clear();
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = writable_path(&dir);
+        manager.save(&path).expect("seed file");
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &path,
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+        assert_eq!(state.status_msg, "先填写标题和分类");
+        assert!(state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+        let reloaded = FragmentManager::load(&path).expect("reload");
+        assert_eq!(reloaded.get_by_id(&a).unwrap().title, "Alpha");
+    }
+
+    #[test]
+    fn save_fails_on_shortcut_conflict_and_stays() {
+        let ctx = ctx_lang(UiLanguage::En);
+        let (mut manager, a, b) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        shortcuts.set(a.clone(), valid_shortcut());
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &b);
+        state.form_shortcut = Some(valid_shortcut());
+        assert!(!state.request_leave(PendingLeave::New));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &writable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert_eq!(state.editing_id.as_deref(), Some(b.as_str()));
+        assert!(shortcuts.get(&b).is_none());
+        assert!(!state.shortcut_error.is_empty());
+        assert!(state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+    }
+
+    #[test]
+    fn save_fails_on_file_write_and_stays() {
+        let ctx = ctx_lang(UiLanguage::Zh);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Changed".into();
+        assert!(!state.request_leave(PendingLeave::Close));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = state.apply_unsaved_prompt(
+            UnsavedPromptChoice::Save,
+            &ctx,
+            &mut manager,
+            &unwritable_path(&dir),
+            &mut shortcuts,
+            false,
+        );
+        assert!(!saved);
+        assert!(state.open);
+        assert_eq!(state.status_msg, "写入文件失败");
+        // 落盘失败必须回滚内存，不能把未完成的更改留在 manager 里。
+        assert_eq!(manager.get_by_id(&a).unwrap().title, "Alpha");
+        assert!(state.has_unsaved_changes());
+        assert!(state.pending_leave.is_none());
+        assert_eq!(state.form_title, "Changed");
+        assert!(state.open);
+    }
+
+    #[test]
+    fn editor_save_clears_dirty_without_prompt() {
+        let ctx = ctx_lang(UiLanguage::En);
+        let (mut manager, a, _) = seed_two_fragments();
+        let mut shortcuts = FragmentShortcutStore::default();
+        let mut state = FragmentLibraryState::new();
+        load_into(&mut state, &manager, &shortcuts, &a);
+        state.form_title = "Saved title".into();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(state
+            .try_save_current_form(
+                &ctx,
+                &mut manager,
+                &writable_path(&dir),
+                &mut shortcuts,
+                false,
+            )
+            .is_saved());
+        assert!(!state.has_unsaved_changes());
+        assert!(state.request_leave(PendingLeave::Close));
+        assert!(state.pending_leave.is_none());
+    }
+
+    #[test]
+    fn no_prompt_when_new_form_has_no_edits() {
+        let mut state = FragmentLibraryState::new();
+        state.open = true;
+        state.clear_form();
+        assert!(!state.has_unsaved_changes());
+        assert!(state.request_leave(PendingLeave::Close));
+        assert!(state.request_leave(PendingLeave::New));
+    }
 }
