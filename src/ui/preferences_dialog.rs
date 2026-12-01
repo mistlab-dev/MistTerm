@@ -29,6 +29,25 @@ const PREFERENCES_NAV_SELECTED_ID: &str = "preferences_nav_selected";
 /// 导航模式标记（temp data）；置位后 `preferences_collapsing` 不再画折叠头。
 const PREFERENCES_NAV_MODE_ID: &str = "preferences_nav_mode";
 
+fn preferences_nav_column_width(
+    ui: &egui::Ui,
+    ctx: &egui::Context,
+    theme: &crate::ui::theme::Theme,
+    avail_w: f32,
+    div_w: f32,
+) -> f32 {
+    let font = egui::FontId::proportional(theme.font_size_menu_item());
+    let mut max_label = 0.0_f32;
+    for (en, zh) in PREFERENCES_NAV {
+        let label = crate::i18n::tr(ctx, en, zh);
+        let galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::WHITE)
+        });
+        max_label = max_label.max(galley.size().x);
+    }
+    crate::ui::layout_util::split_pane_nav_width(max_label, avail_w, div_w)
+}
+
 impl MistTermApp {
     /// #282：打开偏好设置并定位「团队与同步」分类（左导航 index 7）。
     /// 供团队成员弹窗「去登录」等入口复用，保持单一入口。
@@ -73,6 +92,7 @@ impl MistTermApp {
             .fixed_size(modal_sz)
             .show(ctx, |ui| {
                 crate::ui::chrome::modal_content_frame(theme).show(ui, |ui| {
+                    layout_util::with_split_pane_field_text_pad(ui, |ui| {
                     layout_util::set_width_to_available(ui);
                     ui.vertical(|ui| {
                         Self::modal_header(
@@ -102,6 +122,7 @@ impl MistTermApp {
                                 &mut should_close,
                             );
                         });
+                    });
                     });
                 });
             });
@@ -144,7 +165,6 @@ impl MistTermApp {
         text_low: egui::Color32,
         should_close: &mut bool,
     ) {
-        let body_h = ui.available_height().max(120.0);
         let nav_id = egui::Id::unique(PREFERENCES_NAV_SELECTED_ID);
         let mut selected = ui
             .data_mut(|d| d.get_persisted::<usize>(nav_id))
@@ -153,61 +173,68 @@ impl MistTermApp {
             selected = 0;
         }
 
-        // 用绝对矩形铺底并贴住中缝，避免 allocate_ui 按内容收窄后在中缝左侧
-        // 露出一条面板底（暗夜 RGB 30,30,30，约 6px）缝。
-        let avail_w = ui.available_width();
-        let nav_w = (avail_w * 0.18).clamp(80.0, 120.0);
-        let div_w = theme.size_split_pane_divider_w();
-        let origin = ui.cursor().min;
-        let nav_rect = egui::Rect::from_min_size(origin, egui::vec2(nav_w, body_h));
-        let div_rect = egui::Rect::from_min_size(
-            egui::pos2(nav_rect.max.x, origin.y),
-            egui::vec2(div_w, body_h),
-        );
-        let detail_rect = egui::Rect::from_min_max(
-            egui::pos2(div_rect.max.x, origin.y),
-            egui::pos2((origin.x + avail_w).max(div_rect.max.x + 80.0), origin.y + body_h),
-        );
-        ui.painter()
-            .rect_filled(nav_rect, 0.0, theme.color_split_nav_fill());
-        ui.painter()
-            .rect_filled(div_rect, 0.0, theme.color_split_pane_divider());
-        ui.painter()
-            .rect_filled(detail_rect, 0.0, theme.color_split_detail_fill());
-        ui.allocate_rect(
-            egui::Rect::from_min_max(nav_rect.min, detail_rect.max),
-            egui::Sense::hover(),
-        );
+        // #536：先抵消弹窗内容区 16px 外边，分栏底色铺到对话框内缘；栏内再统一 16px，
+        // 避免左栏文字叠到约 36px、右栏卡片贴中缝。
+        crate::ui::chrome::show_split_manager_row(ui, theme, |ui| {
+            let body_h = ui.available_height().max(120.0);
+            let avail_w = ui.available_width();
+            let div_w = theme.size_split_pane_divider_w();
+            let nav_w = preferences_nav_column_width(ui, ctx, theme, avail_w, div_w);
+            // 用绝对矩形铺底并贴住中缝，避免 allocate_ui 按内容收窄后在中缝左侧
+            // 露出一条面板底（暗夜 RGB 30,30,30，约 6px）缝。
+            let origin = ui.cursor().min;
+            let nav_rect = egui::Rect::from_min_size(origin, egui::vec2(nav_w, body_h));
+            let div_rect = egui::Rect::from_min_size(
+                egui::pos2(nav_rect.max.x, origin.y),
+                egui::vec2(div_w, body_h),
+            );
+            let detail_rect = egui::Rect::from_min_max(
+                egui::pos2(div_rect.max.x, origin.y),
+                egui::pos2((origin.x + avail_w).max(div_rect.max.x + 80.0), origin.y + body_h),
+            );
+            ui.painter()
+                .rect_filled(nav_rect, 0.0, theme.color_split_nav_fill());
+            ui.painter()
+                .rect_filled(div_rect, 0.0, theme.color_split_pane_divider());
+            ui.painter()
+                .rect_filled(detail_rect, 0.0, theme.color_split_detail_fill());
+            ui.allocate_rect(
+                egui::Rect::from_min_max(nav_rect.min, detail_rect.max),
+                egui::Sense::hover(),
+            );
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
-            ui.set_clip_rect(nav_rect);
-            ui.set_min_size(egui::vec2(nav_w, body_h));
-            ui.spacing_mut().item_spacing.y = theme.spacing_xs();
-            egui::ScrollArea::vertical()
-                .id_salt("preferences_nav_scroll")
-                .auto_shrink([false; 2])
-                .max_height(body_h)
-                .show(ui, |ui| {
-                    layout_util::set_width_to_available(ui);
-                    for (idx, (en, zh)) in PREFERENCES_NAV.iter().enumerate() {
-                        let label = crate::i18n::tr(ctx, en, zh);
-                        if crate::ui::chrome::menu_theme_item(
-                            ui,
-                            theme,
-                            idx == selected,
-                            label,
-                        )
-                        .clicked()
-                        {
-                            selected = idx;
-                        }
-                    }
+            ui.scope_builder(egui::UiBuilder::new().max_rect(nav_rect), |ui| {
+                ui.set_clip_rect(nav_rect);
+                ui.set_min_size(egui::vec2(nav_w, body_h));
+                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = theme.spacing_xs();
+                    egui::ScrollArea::vertical()
+                        .id_salt("preferences_nav_scroll")
+                        .auto_shrink([false; 2])
+                        .max_height(ui.available_height().max(80.0))
+                        .show(ui, |ui| {
+                            layout_util::set_width_to_available(ui);
+                            for (idx, (en, zh)) in PREFERENCES_NAV.iter().enumerate() {
+                                let label = crate::i18n::tr(ctx, en, zh);
+                                if crate::ui::chrome::preferences_nav_item(
+                                    ui,
+                                    theme,
+                                    idx == selected,
+                                    label,
+                                )
+                                .clicked()
+                                {
+                                    selected = idx;
+                                }
+                            }
+                        });
                 });
-        });
+            });
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(detail_rect), |ui| {
-            ui.set_clip_rect(detail_rect);
-            ui.set_min_size(detail_rect.size());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(detail_rect), |ui| {
+                ui.set_clip_rect(detail_rect);
+                ui.set_min_size(detail_rect.size());
+                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
                     let (en, zh) = PREFERENCES_NAV[selected];
                     ui.label(
                         RichText::new(crate::i18n::tr(ctx, en, zh))
@@ -235,6 +262,8 @@ impl MistTermApp {
                                 should_close,
                             );
                         });
+                });
+            });
         });
 
         ui.data_mut(|d| d.insert_persisted(nav_id, selected));

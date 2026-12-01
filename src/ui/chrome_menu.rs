@@ -59,6 +59,22 @@ pub fn menu_theme_item(ui: &mut Ui, theme: &Theme, selected: bool, name: &str) -
     menu_selectable_row(ui, theme, selected, name, true)
 }
 
+
+/// 设置页左栏导航行（#536）：不要菜单那套「12px 按钮内边 + 勾选槽」，
+/// 否则文字会距栏左缘约 36px。文字由调用方的 16px 栏内边承托，这里不再额外水平缩进。
+pub fn preferences_nav_item(
+    ui: &mut Ui,
+    theme: &Theme,
+    selected: bool,
+    name: &str,
+) -> egui::Response {
+    let prev = ui.spacing().button_padding;
+    ui.spacing_mut().button_padding = egui::vec2(0.0, prev.y);
+    let response = menu_selectable_row(ui, theme, selected, name, false);
+    ui.spacing_mut().button_padding = prev;
+    response
+}
+
 /// 菜单/偏好里的可选行：弱灰悬停/选中底 + 可选左侧 ✓，不再用文本拖选高亮。
 fn menu_selectable_row(
     ui: &mut Ui,
