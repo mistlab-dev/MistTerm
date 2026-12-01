@@ -67,8 +67,8 @@ use std::time::{Duration, Instant};
 
 #[path = "app_notifications.rs"]
 mod notifications;
-pub(crate) use notifications::{ToastAction, ToastKind};
-use notifications::{status_message_body, ActiveToast};
+pub(crate) use notifications::{ActiveToast, ToastAction, ToastKind};
+use notifications::status_message_body;
 
 #[path = "app_responsive.rs"]
 mod responsive;
