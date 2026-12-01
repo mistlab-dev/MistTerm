@@ -2303,7 +2303,8 @@ impl Theme {
     }
 
     pub fn spacing_modal_content_y(&self) -> f32 {
-        14.0
+        // #540：与左右一样锁定 16px，避免对话框上下比左右更紧。
+        16.0
     }
 
     pub fn spacing_modal_header_after_title(&self) -> f32 {
@@ -2786,10 +2787,12 @@ impl Theme {
     }
     /// 右 dock 正文区内边距(比通用 region 更紧凑)
     pub fn spacing_right_dock_pad_x(&self) -> f32 {
-        4.0
+        // #540：侧栏内容区左右内边 16px（标题带用负外边抵消，仍铺到壳层边缘）。
+        16.0
     }
     pub fn spacing_right_dock_pad_y(&self) -> f32 {
-        4.0
+        // #540：侧栏内容区上下内边 16px；标题带顶边同样抵消，保持贴齐壳层顶。
+        16.0
     }
     /// 左栏｜终端｜右栏之间的缝隙(露出 Central 底色)
     pub fn spacing_region_gap(&self) -> f32 {
@@ -2825,7 +2828,10 @@ impl Theme {
     }
 
     pub fn right_dock_content_margin(&self) -> egui::Margin {
-        egui::Margin::symmetric(self.spacing_right_dock_pad_x() as i8, 0)
+        egui::Margin::symmetric(
+            self.spacing_right_dock_pad_x() as i8,
+            self.spacing_right_dock_pad_y() as i8,
+        )
     }
 
     pub fn terminal_content_margin(&self) -> egui::Margin {

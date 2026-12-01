@@ -1414,7 +1414,6 @@ impl AiPanel {
                 }
                 crate::ui::chrome::right_dock_header_divider(ui, theme);
                 ui.spacing_mut().item_spacing.y = prev_gap_y;
-                ui.add_space(theme.spacing_xs());
                 self.key_configured_stored = app_settings.ai.has_api_key();
                 self.show_panel_body(ui, ctx, theme, app_settings);
             },

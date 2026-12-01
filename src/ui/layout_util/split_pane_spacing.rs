@@ -1,18 +1,22 @@
-//! 左右分栏界面的统一间距（#536）。
+//! 分栏、卡片、带表单/列表/标题的窗口和侧栏内容区的统一间距（#536 左右，#540 补上下及其它界面）。
 //!
-//! 命令片段库、设置、发送序列、自动化规则，以及同一套左右分栏的「文件」面板，
-//! 共用这一组数字，避免有的贴边、有的 14px、有的 36px。
+//! - 标题、列表文字、字段标签、输入框、卡片内容：距该栏 / 该卡片 / 该侧栏内容区的上、下、左、右内边都是 16px
+//! - 输入框内文字：左右至少 12px，左对齐；不要为了上下也 12px 去加高单行输入框
 //!
-//! - 分栏里的标题、列表/导航文字、字段名、输入框、卡片：距分栏线和该栏左右内缘 16px
-//! - 输入框内文字：左右至少 12px，左对齐
-//!
-//! 弹窗若已有 [`Theme::spacing_modal_content_x`]（16px）外框内边，分栏行应先用
-//! [`show_split_row_bleed`] 抵消水平内边，再在栏内使用本模块的 16px，避免叠成 32px。
+//! 弹窗若已有 16px 模态边距，分栏行应先用 [`show_split_row_bleed`] 抵消已贴到容器边的那一侧
+//!（通常是左右，以及贴底时的下边），再在栏内使用本模块的 16px，避免叠成 32/36px。
+//! 卡片内再嵌分栏时同样先扣卡片内边。
 
 use eframe::egui;
 
+/// 分栏 / 卡片 / 侧栏内容区 / 窗口内容的锁定四边内边（#540）。
+pub const CONTENT_INSET: f32 = 16.0;
+
 /// 分栏内容距分栏线和该栏左右内缘的水平内边。
-pub const SPLIT_PANE_CONTENT_PAD_X: f32 = 16.0;
+pub const SPLIT_PANE_CONTENT_PAD_X: f32 = CONTENT_INSET;
+
+/// 分栏内容距该栏上、下内缘的垂直内边。
+pub const SPLIT_PANE_CONTENT_PAD_Y: f32 = CONTENT_INSET;
 
 /// 这些分栏界面里，输入框内文字的最小水平内边。
 pub const SPLIT_PANE_FIELD_TEXT_PAD_X: f32 = 12.0;
@@ -28,39 +32,63 @@ fn field_text_pad_count_id() -> egui::Id {
     egui::Id::new(FIELD_TEXT_PAD_COUNT_ID)
 }
 
-/// 栏内内容区的水平 inner margin（上下不加，以免改变原有纵向节奏）。
+/// 栏内 / 卡片 / 侧栏内容区的四边 inner margin，均为 16px。
 pub fn split_pane_content_margin() -> egui::Margin {
-    egui::Margin::symmetric(SPLIT_PANE_CONTENT_PAD_X as i8, 0)
+    content_inset_margin()
+}
+
+/// 锁定的 16px 四边内边，供卡片和同类内容容器复用。
+pub fn content_inset_margin() -> egui::Margin {
+    egui::Margin::same(CONTENT_INSET as i8)
 }
 
 pub fn split_pane_content_frame() -> egui::Frame {
     egui::Frame::NONE.inner_margin(split_pane_content_margin())
 }
 
-/// 抵消弹窗内容区左右内边，让分栏底色铺到对话框左右内缘。
-pub fn split_pane_bleed_outer_margin(modal_content_x: f32) -> egui::Margin {
-    let x = modal_content_x as i8;
+/// 把已有容器内边变成负的 outer margin，让分栏底色铺到该容器内缘。
+pub fn split_pane_bleed_outer_margin(inset: egui::Margin) -> egui::Margin {
     egui::Margin {
-        left: -x,
-        right: -x,
-        top: 0,
-        bottom: 0,
+        left: -inset.left,
+        right: -inset.right,
+        top: -inset.top,
+        bottom: -inset.bottom,
     }
 }
 
-/// 在已有 `spacing_modal_content_x` 的弹窗里绘制分栏行：先向外扩展再由栏内 16px 收口。
+/// 弹窗分栏行要抵消的模态边距：左右始终扣；仅当这一行贴着对话框底时再扣下边，避免与页头叠 32px。
+pub fn split_pane_modal_bleed_inset(modal_content_x: f32, bleed_bottom_y: f32) -> egui::Margin {
+    egui::Margin {
+        left: modal_content_x as i8,
+        right: modal_content_x as i8,
+        top: 0,
+        bottom: bleed_bottom_y as i8,
+    }
+}
+
+/// 卡片内再嵌分栏时要抵消的卡片内边：左右与底边扣掉，顶边留给卡片标题。
+pub fn split_pane_card_bleed_inset() -> egui::Margin {
+    egui::Margin {
+        left: CONTENT_INSET as i8,
+        right: CONTENT_INSET as i8,
+        top: 0,
+        bottom: CONTENT_INSET as i8,
+    }
+}
+
+/// 在已有模态 / 卡片内边的容器里绘制分栏行：先向外扩展再由栏内 16px 收口。
 pub fn show_split_row_bleed<R>(
     ui: &mut egui::Ui,
-    modal_content_x: f32,
+    inset: egui::Margin,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     egui::Frame::NONE
-        .outer_margin(split_pane_bleed_outer_margin(modal_content_x))
+        .outer_margin(split_pane_bleed_outer_margin(inset))
         .show(ui, add_contents)
         .inner
 }
 
-/// 在一栏内给标题/列表/字段/输入框/卡片加上 16px 左右内边，并启用框内 12px 文字间距。
+/// 在一栏内给标题/列表/字段/输入框/卡片加上 16px 四边内边，并启用框内 12px 文字间距。
 pub fn show_split_pane_content<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
@@ -143,22 +171,47 @@ mod tests {
 
     #[test]
     fn split_pane_tokens_are_the_locked_16_and_12() {
+        assert_eq!(CONTENT_INSET, 16.0);
         assert_eq!(SPLIT_PANE_CONTENT_PAD_X, 16.0);
+        assert_eq!(SPLIT_PANE_CONTENT_PAD_Y, 16.0);
         assert_eq!(SPLIT_PANE_FIELD_TEXT_PAD_X, 12.0);
         let m = split_pane_content_margin();
         assert_eq!(m.left, 16);
         assert_eq!(m.right, 16);
-        assert_eq!(m.top, 0);
-        assert_eq!(m.bottom, 0);
+        assert_eq!(m.top, 16);
+        assert_eq!(m.bottom, 16);
+        let card = content_inset_margin();
+        assert_eq!(card.left, 16);
+        assert_eq!(card.right, 16);
+        assert_eq!(card.top, 16);
+        assert_eq!(card.bottom, 16);
     }
 
     #[test]
-    fn bleed_cancels_modal_content_x_only_horizontally() {
-        let bleed = split_pane_bleed_outer_margin(16.0);
-        assert_eq!(bleed.left, -16);
-        assert_eq!(bleed.right, -16);
-        assert_eq!(bleed.top, 0);
-        assert_eq!(bleed.bottom, 0);
+    fn bleed_cancels_only_the_requested_sides() {
+        let horizontal = split_pane_bleed_outer_margin(split_pane_modal_bleed_inset(16.0, 0.0));
+        assert_eq!(horizontal.left, -16);
+        assert_eq!(horizontal.right, -16);
+        assert_eq!(horizontal.top, 0);
+        assert_eq!(horizontal.bottom, 0);
+
+        let flush_bottom = split_pane_bleed_outer_margin(split_pane_modal_bleed_inset(16.0, 16.0));
+        assert_eq!(flush_bottom.left, -16);
+        assert_eq!(flush_bottom.right, -16);
+        assert_eq!(flush_bottom.top, 0);
+        assert_eq!(flush_bottom.bottom, -16);
+
+        let card = split_pane_bleed_outer_margin(split_pane_card_bleed_inset());
+        assert_eq!(card.left, -16);
+        assert_eq!(card.right, -16);
+        assert_eq!(card.top, 0);
+        assert_eq!(card.bottom, -16);
+    }
+
+    #[test]
+    fn field_text_pad_stays_horizontal_only() {
+        // #540：框内文字左右至少 12px，但不为上下 12px 加高单行输入框。
+        assert_eq!(SPLIT_PANE_FIELD_TEXT_PAD_X, 12.0);
     }
 
     #[test]

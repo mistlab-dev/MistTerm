@@ -134,12 +134,40 @@ pub fn split_pane_divider(ui: &mut Ui, theme: &Theme, height: f32) {
 
 
 /// 抵消弹窗内容区左右 16px，让分栏底色铺到对话框内缘（#536）。
+/// 分栏下方若还有页脚，不要扣下边，避免与页脚重叠。
 pub fn show_split_manager_row<R>(
     ui: &mut Ui,
     theme: &Theme,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    crate::ui::layout_util::show_split_row_bleed(ui, theme.spacing_modal_content_x(), add_contents)
+    show_split_manager_row_ex(ui, theme, false, add_contents)
+}
+
+/// 分栏行贴着对话框底时，再扣掉模态下边 16px，避免栏内 16px 叠成 32px（#540）。
+pub fn show_split_manager_row_flush_bottom<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    show_split_manager_row_ex(ui, theme, true, add_contents)
+}
+
+fn show_split_manager_row_ex<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    flush_bottom: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let bottom = if flush_bottom {
+        theme.spacing_modal_content_y()
+    } else {
+        0.0
+    };
+    crate::ui::layout_util::show_split_row_bleed(
+        ui,
+        crate::ui::layout_util::split_pane_modal_bleed_inset(theme.spacing_modal_content_x(), bottom),
+        add_contents,
+    )
 }
 
 /// 分栏的一列：铺底 + 16px 内容内边（#536）。左右两列须依次调用，避免同时捕获 `&mut self`。

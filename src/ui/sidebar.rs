@@ -120,12 +120,11 @@ impl Sidebar {
         let shell = panel.response.rect;
         // 标题带右端补齐。
         //
-        // `frame_right_dock_header_band` 的内边距(6) 比面板内边距(4) 大，带底色的填充
-        // 右端比面板右边缘短 6px，标题行右端于是漏出一条比带底色亮一档的竖缝，单独看
-        // 就像「多出来一条线」。面板 rect 这时已确定，按同一底色把这段补上（该 6px 内
-        // 只有背景，不压标题与收起钮）。
+        // 标题带自身还有 `spacing_panel_title_pad_x` 内边，带底色可能比壳层右缘短一截。
+        // 面板 rect 这时已确定，按同一底色把这段补上（该区域内只有背景，不压标题与收起钮）。
         let sliver_w = theme.spacing_panel_title_pad_x();
-        let band_top = shell.top() - theme.spacing_right_dock_pad_y();
+        // 标题带顶边已用负外边抵消内容区内边，与壳层顶对齐（#540）。
+        let band_top = shell.top();
         let band_bottom = band_top + theme.size_panel_header_row_h();
         if shell.width() > sliver_w * 2.0 {
             let sliver = egui::Rect::from_min_max(
@@ -210,8 +209,6 @@ impl Sidebar {
                         });
                     });
                 crate::ui::chrome::right_dock_header_divider(ui, theme);
-                // 与命令片段面板一致：分隔线后留出一段呼吸空间，再进入搜索区
-                ui.add_space(theme.spacing_dock_section_gap());
 
                 // 搜索框 + 「＋新建」同一行：搜索框吃掉按钮和间距之外的全部宽度。
                 // 按钮宽度必须取真实值(panel_header_new_button_width)，

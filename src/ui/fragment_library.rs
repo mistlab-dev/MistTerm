@@ -765,10 +765,10 @@ impl FragmentLibraryState {
                 });
                 ui.separator();
 
-                // 主内容区占满窗口剩余高度。分栏行先抵消弹窗 16px 外边再在栏内统一 16px（#536）。
-                let body_h = ui.available_height().max(180.0);
-                let list_scroll_h = (body_h - 52.0).max(100.0);
-                chrome::show_split_manager_row(ui, theme, |ui| {
+                // 主内容区占满窗口剩余高度。分栏行先抵消弹窗左右和下边 16px，再在栏内统一 16px（#536 / #540）。
+                chrome::show_split_manager_row_flush_bottom(ui, theme, |ui| {
+                    let body_h = ui.available_height().max(180.0);
+                    let list_scroll_h = (body_h - 52.0).max(100.0);
                     let row_w = ui.available_width();
                     let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
                     let right_w = (row_w - left_col - theme.size_split_pane_divider_w()).max(200.0);
