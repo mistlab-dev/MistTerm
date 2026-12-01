@@ -9644,7 +9644,13 @@ impl MistTermApp {
                 self.active_terminal_has_keyboard_focus(),
                 ctx.egui_wants_keyboard_input(),
             );
-        if let Some(menu) = &mut self.native_menu {
+        let fragment_shortcuts_armed = self.app_global_shortcuts_enabled()
+            && !self.fragment_state.fragment_library.open
+            && !self.fragment_state.send_sequence_dialog.open
+            && !self.rule_manager_dialog.open
+            && !self.fragment_state.team_fragment_editor.open
+            && !self.fragment_state.team_fragment_editor.capturing_shortcut;
+        let drained = if let Some(menu) = &mut self.native_menu {
             menu.sync(
                 ctx,
                 self.app_settings.ui_language,
@@ -9660,9 +9666,24 @@ impl MistTermApp {
                 self.theme_manager.current,
                 local_shell_shortcut_armed,
             );
-            let actions = menu.drain_actions();
-            for action in actions {
+            menu.sync_fragment_shortcuts(
+                fragment_shortcuts_armed,
+                &self.fragment_state.fragment_shortcut_store,
+            );
+            Some(menu.drain_events())
+        } else {
+            None
+        };
+        if let Some(events) = drained {
+            for action in events.actions {
                 self.handle_mac_menu_action(action, ctx, frame);
+            }
+            for fid in events.fragment_ids {
+                if let Some(frag) = self.resolve_fragment_stats_by_id(&fid) {
+                    self.begin_fragment_insert(ctx, &frag, false);
+                } else if self.fragment_state.fragment_shortcut_store.clear(&fid) {
+                    let _ = self.fragment_state.fragment_shortcut_store.save();
+                }
             }
         }
         // 系统会反复把首项改回可执行文件名 mistterm，每帧纠正为 MistTerm

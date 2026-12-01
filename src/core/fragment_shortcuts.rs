@@ -57,14 +57,7 @@ impl FragmentShortcut {
             && a.command == b.command
     }
 
-    pub fn matches(
-        &self,
-        key: &str,
-        ctrl: bool,
-        shift: bool,
-        alt: bool,
-        command: bool,
-    ) -> bool {
+    pub fn matches(&self, key: &str, ctrl: bool, shift: bool, alt: bool, command: bool) -> bool {
         let pressed = FragmentShortcut::new(key, ctrl, shift, alt, command);
         self.same_combo(&pressed, KeyPlatform::current())
     }
@@ -340,11 +333,19 @@ fn reserved_app_shortcuts(platform: KeyPlatform) -> Vec<FragmentShortcut> {
             // ⌘⇧：片段选择器、AI、分屏等；⌘⇧3/4/5 是系统截图。
             // 不含 H：应用没有 ⌘⇧H 处理器（⌘H 系统级 Hide App 已在上面
             // 单键列表里保留），⌘⇧H 应可绑定并在终端触发。
-            for k in ["J", "A", "L", "D", "U", "N", "E", "P", "Z", "Tab", "Num3", "Num4", "Num5"] {
+            for k in [
+                "J", "A", "L", "D", "U", "N", "E", "P", "Z", "Tab", "Num3", "Num4", "Num5",
+            ] {
                 out.push(cmd_shift(k));
             }
             out.push(FragmentShortcut::new("ArrowLeft", false, false, true, true));
-            out.push(FragmentShortcut::new("ArrowRight", false, false, true, true));
+            out.push(FragmentShortcut::new(
+                "ArrowRight",
+                false,
+                false,
+                true,
+                true,
+            ));
             out.push(FragmentShortcut::new("F", true, false, false, true)); // 全屏 ⌃⌘F
         }
         KeyPlatform::Other => {
@@ -352,8 +353,26 @@ fn reserved_app_shortcuts(platform: KeyPlatform) -> Vec<FragmentShortcut> {
             // Ctrl+Shift：标签、片段选择器、AI、分屏、终端复制粘贴、SFTP 等。
             // 不含 H：应用没有 Ctrl+Shift+H 处理器，应可绑定并在终端触发。
             for k in [
-                "T", "W", "J", "A", "L", "D", "U", "S", "C", "V", "N", "E", "P", "Tab",
-                "ArrowLeft", "ArrowRight", "F9", "F10", "Backspace", "Escape",
+                "T",
+                "W",
+                "J",
+                "A",
+                "L",
+                "D",
+                "U",
+                "S",
+                "C",
+                "V",
+                "N",
+                "E",
+                "P",
+                "Tab",
+                "ArrowLeft",
+                "ArrowRight",
+                "F9",
+                "F10",
+                "Backspace",
+                "Escape",
             ] {
                 out.push(ctrl_shift(k));
             }
@@ -376,7 +395,10 @@ pub fn is_standalone_modifier_key(name: &str) -> bool {
     if n.is_empty() {
         return true;
     }
-    let base = n.strip_suffix("Left").or_else(|| n.strip_suffix("Right")).unwrap_or(n);
+    let base = n
+        .strip_suffix("Left")
+        .or_else(|| n.strip_suffix("Right"))
+        .unwrap_or(n);
     base.eq_ignore_ascii_case("Shift")
         || base.eq_ignore_ascii_case("Control")
         || base.eq_ignore_ascii_case("Ctrl")
@@ -442,6 +464,135 @@ pub fn validate_shortcut_for(
     }
 
     Ok(())
+}
+
+/// macOS NSMenu 加速键规格（给原生菜单挂 keyEquivalent 用，不改用户可见文案）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacosKeyEquivalentSpec {
+    /// muda / `keyboard_types::Code` 名，如 `"KeyH"`、`"Digit1"`、`"ArrowLeft"`。
+    pub code_name: &'static str,
+    pub command: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// 把已保存的片段快捷键转成 macOS 菜单加速键规格。
+///
+/// 主键用 egui `Key` 的 Debug 名（与录制 / `poll_fragment_shortcut` 一致）。
+/// 无法映射的键返回 `None`，调用方应跳过挂菜单，避免挂错加速键。
+pub fn macos_key_equivalent_spec(shortcut: &FragmentShortcut) -> Option<MacosKeyEquivalentSpec> {
+    let code_name = egui_key_debug_name_to_code_name(&shortcut.key)?;
+    Some(MacosKeyEquivalentSpec {
+        code_name,
+        command: shortcut.command,
+        ctrl: shortcut.ctrl,
+        shift: shortcut.shift,
+        alt: shortcut.alt,
+    })
+}
+
+/// egui `Key` Debug 名 → `keyboard_types::Code` 名。
+pub fn egui_key_debug_name_to_code_name(name: &str) -> Option<&'static str> {
+    let n = name.trim();
+    if n.len() == 1 {
+        let c = n.chars().next()?.to_ascii_uppercase();
+        return match c {
+            'A' => Some("KeyA"),
+            'B' => Some("KeyB"),
+            'C' => Some("KeyC"),
+            'D' => Some("KeyD"),
+            'E' => Some("KeyE"),
+            'F' => Some("KeyF"),
+            'G' => Some("KeyG"),
+            'H' => Some("KeyH"),
+            'I' => Some("KeyI"),
+            'J' => Some("KeyJ"),
+            'K' => Some("KeyK"),
+            'L' => Some("KeyL"),
+            'M' => Some("KeyM"),
+            'N' => Some("KeyN"),
+            'O' => Some("KeyO"),
+            'P' => Some("KeyP"),
+            'Q' => Some("KeyQ"),
+            'R' => Some("KeyR"),
+            'S' => Some("KeyS"),
+            'T' => Some("KeyT"),
+            'U' => Some("KeyU"),
+            'V' => Some("KeyV"),
+            'W' => Some("KeyW"),
+            'X' => Some("KeyX"),
+            'Y' => Some("KeyY"),
+            'Z' => Some("KeyZ"),
+            '0' => Some("Digit0"),
+            '1' => Some("Digit1"),
+            '2' => Some("Digit2"),
+            '3' => Some("Digit3"),
+            '4' => Some("Digit4"),
+            '5' => Some("Digit5"),
+            '6' => Some("Digit6"),
+            '7' => Some("Digit7"),
+            '8' => Some("Digit8"),
+            '9' => Some("Digit9"),
+            _ => None,
+        };
+    }
+    if let Some(rest) = n.strip_prefix("Num") {
+        return match rest {
+            "0" => Some("Digit0"),
+            "1" => Some("Digit1"),
+            "2" => Some("Digit2"),
+            "3" => Some("Digit3"),
+            "4" => Some("Digit4"),
+            "5" => Some("Digit5"),
+            "6" => Some("Digit6"),
+            "7" => Some("Digit7"),
+            "8" => Some("Digit8"),
+            "9" => Some("Digit9"),
+            _ => None,
+        };
+    }
+    match n {
+        "ArrowDown" => Some("ArrowDown"),
+        "ArrowLeft" => Some("ArrowLeft"),
+        "ArrowRight" => Some("ArrowRight"),
+        "ArrowUp" => Some("ArrowUp"),
+        "Escape" => Some("Escape"),
+        "Tab" => Some("Tab"),
+        "Backspace" => Some("Backspace"),
+        "Enter" => Some("Enter"),
+        "Space" => Some("Space"),
+        "Insert" => Some("Insert"),
+        "Delete" => Some("Delete"),
+        "Home" => Some("Home"),
+        "End" => Some("End"),
+        "PageUp" => Some("PageUp"),
+        "PageDown" => Some("PageDown"),
+        "Comma" => Some("Comma"),
+        "Backslash" => Some("Backslash"),
+        "Slash" => Some("Slash"),
+        "Minus" => Some("Minus"),
+        "Period" => Some("Period"),
+        "Equals" | "Plus" => Some("Equal"),
+        "Semicolon" => Some("Semicolon"),
+        "Quote" => Some("Quote"),
+        "Backtick" => Some("Backquote"),
+        "OpenBracket" => Some("BracketLeft"),
+        "CloseBracket" => Some("BracketRight"),
+        "F1" => Some("F1"),
+        "F2" => Some("F2"),
+        "F3" => Some("F3"),
+        "F4" => Some("F4"),
+        "F5" => Some("F5"),
+        "F6" => Some("F6"),
+        "F7" => Some("F7"),
+        "F8" => Some("F8"),
+        "F9" => Some("F9"),
+        "F10" => Some("F10"),
+        "F11" => Some("F11"),
+        "F12" => Some("F12"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -553,14 +704,17 @@ mod tests {
     fn other_fragment_conflict_ignores_command_flag() {
         let mut store = FragmentShortcutStore::default();
         // 旧版存下的（不带 command）与新录制的（带 command）是同一个组合
-        store
-            .bindings
-            .insert("a".into(), FragmentShortcut::new("Y", true, true, false, false));
+        store.bindings.insert(
+            "a".into(),
+            FragmentShortcut::new("Y", true, true, false, false),
+        );
         assert_eq!(
             validate_shortcut_for(&store, &win("Y", true, true, false), Some("b"), WIN),
             Err(ShortcutConflict::OtherFragment("a".into()))
         );
-        assert!(validate_shortcut_for(&store, &win("Y", true, true, false), Some("a"), WIN).is_ok());
+        assert!(
+            validate_shortcut_for(&store, &win("Y", true, true, false), Some("a"), WIN).is_ok()
+        );
     }
 
     #[test]
@@ -617,16 +771,12 @@ mod tests {
             store.find_matching_fragment_id("Y", true, true, false, true),
             Some("frag1".into())
         );
-        assert!(
-            store
-                .find_matching_fragment_id("Y", true, false, false, true)
-                .is_none()
-        );
-        assert!(
-            store
-                .find_matching_fragment_id("Z", true, true, false, true)
-                .is_none()
-        );
+        assert!(store
+            .find_matching_fragment_id("Y", true, false, false, true)
+            .is_none());
+        assert!(store
+            .find_matching_fragment_id("Z", true, true, false, true)
+            .is_none());
     }
 
     /// #467：egui 0.37 上报的左右修饰键（ShiftLeft / ControlRight /
@@ -668,10 +818,19 @@ mod tests {
         // display_label 按编译目标平台渲染（display_label_has_modifiers 同款口径），
         // 断言只要求出现 H 且不是 `ShiftLeft` 之类的修饰键残留。
         let mac = FragmentShortcut::new("H", false, true, false, true);
-        assert!(check(&mac, MAC).is_ok(), "⌘⇧H should be recordable on macOS");
+        assert!(
+            check(&mac, MAC).is_ok(),
+            "⌘⇧H should be recordable on macOS"
+        );
         let mac_label = mac.display_label();
-        assert!(mac_label.ends_with('H'), "label should end with H: {mac_label}");
-        assert!(!mac_label.contains("ShiftLeft"), "label must not contain raw modifier name: {mac_label}");
+        assert!(
+            mac_label.ends_with('H'),
+            "label should end with H: {mac_label}"
+        );
+        assert!(
+            !mac_label.contains("ShiftLeft"),
+            "label must not contain raw modifier name: {mac_label}"
+        );
 
         // Win/Linux：Ctrl+Shift+H 不再在保留列表里，可以保存
         let other = win("H", true, true, false);
@@ -680,14 +839,20 @@ mod tests {
             "Ctrl+Shift+H should be recordable on Win/Linux"
         );
         // display_label 按编译目标平台渲染；非 mac 上 ⌘⇒Ctrl
-        let expected_h = if cfg!(target_os = "macos") { "⌘⇧H" } else { "Ctrl+Shift+H" };
+        let expected_h = if cfg!(target_os = "macos") {
+            "⌘⇧H"
+        } else {
+            "Ctrl+Shift+H"
+        };
         assert_eq!(other.display_label(), expected_h);
 
         // 保存后匹配真实按键事件（key="H" + command + shift）。
         // set() 会按当前平台 normalize；本机非 mac 时直接塞 mac 原始值，
         // 用 conflict_fragment_id_for(MAC) 验证 mac 侧同组合匹配。
         let mut store = FragmentShortcutStore::default();
-        store.bindings.insert("frag_h".into(), mac.normalized_for(MAC));
+        store
+            .bindings
+            .insert("frag_h".into(), mac.normalized_for(MAC));
         assert_eq!(
             store.conflict_fragment_id_for(&mac, None, MAC),
             Some("frag_h".into())
@@ -723,5 +888,29 @@ mod tests {
             check(&win("J", true, true, false), WIN),
             Err(ShortcutConflict::ReservedApp(_))
         ));
+    }
+
+    /// #535：已保存的 ⌘ / ⌘⇧ 字母必须能映射成 NSMenu 加速键规格，
+    /// 这样 macOS 才能走菜单 keyEquivalent，而不是只靠 egui Event::Key。
+    #[test]
+    fn macos_key_equivalent_spec_maps_cmd_and_cmd_shift_letters() {
+        let cmd_shift_h = FragmentShortcut::new("H", false, true, false, true);
+        let spec = macos_key_equivalent_spec(&cmd_shift_h).expect("⌘⇧H");
+        assert_eq!(spec.code_name, "KeyH");
+        assert!(spec.command && spec.shift && !spec.ctrl && !spec.alt);
+
+        let cmd_l = FragmentShortcut::new("L", false, false, false, true);
+        let spec = macos_key_equivalent_spec(&cmd_l).expect("⌘L");
+        assert_eq!(spec.code_name, "KeyL");
+        assert!(spec.command && !spec.shift && !spec.ctrl && !spec.alt);
+
+        // 与录制路径一致：Num 前缀的数字键
+        let cmd_y = FragmentShortcut::new("Y", false, true, false, true);
+        assert_eq!(
+            macos_key_equivalent_spec(&cmd_y).map(|s| s.code_name),
+            Some("KeyY")
+        );
+        assert_eq!(egui_key_debug_name_to_code_name("Num7"), Some("Digit7"));
+        assert_eq!(egui_key_debug_name_to_code_name("ShiftLeft"), None);
     }
 }

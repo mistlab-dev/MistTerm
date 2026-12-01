@@ -9,6 +9,9 @@
 //! - **帮助**：内嵌文档与关于
 
 use super::macos_app_name::APP_DISPLAY_NAME;
+use crate::core::fragment_shortcuts::{
+    macos_key_equivalent_spec, FragmentShortcut, FragmentShortcutStore,
+};
 use crate::i18n::{menu, UiLanguage};
 use muda::{
     accelerator::{Accelerator, Code, Modifiers},
@@ -17,6 +20,12 @@ use muda::{
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::NSString;
+
+/// 隐藏子菜单里预先放好的片段快捷键槽位。每条已保存快捷键占用一槽。
+const FRAGMENT_SHORTCUT_SLOT_COUNT: usize = 48;
+const FRAGMENT_SHORTCUT_SLOT_PREFIX: &str = "mistterm.fragment.shortcut.slot.";
+/// 零宽空格：隐藏子菜单 / 槽位的内部标题，不新增用户可见文案。
+const FRAGMENT_SHORTCUT_HIDDEN_TITLE: &str = "\u{200B}";
 
 /// 系统菜单项激活后映射的动作（由 `MistTermApp` 执行）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +142,11 @@ pub struct NativeAppMenu {
     open_hang_reports: MenuItem,
     help_about: MenuItem,
     last_lang: Option<UiLanguage>,
+    /// #535：隐藏的片段快捷键槽（NSMenu keyEquivalent，终端聚焦时也能触发）。
+    _fragment_shortcut_menu: Submenu,
+    fragment_shortcut_slots: Vec<MenuItem>,
+    fragment_shortcut_assignment: Vec<Option<String>>,
+    fragment_shortcut_signature: Option<(bool, Vec<(String, FragmentShortcut)>)>,
     /// ⌘⌥T 加速键当前是否挂在「Local Shell」菜单项上（#519）。
     /// NSMenu 的 keyEquivalent 在窗口层就被 AppKit 匹配，按键根本到不了 egui，
     /// 所以弹窗/输入框持有键盘时必须把加速键摘掉，否则会绕过 `global_shortcuts_blocked`。
@@ -175,18 +189,9 @@ impl NativeAppMenu {
 
         // ── 终端 ──
         let terminal_menu = Submenu::new(l.terminal_menu, true);
-        let new_session = MenuItem::with_id(
-            "mistterm.terminal.new_session",
-            l.new_session,
-            true,
-            None,
-        );
-        let new_tab = MenuItem::with_id(
-            "mistterm.terminal.new_tab",
-            l.new_tab,
-            true,
-            None,
-        );
+        let new_session =
+            MenuItem::with_id("mistterm.terminal.new_session", l.new_session, true, None);
+        let new_tab = MenuItem::with_id("mistterm.terminal.new_tab", l.new_tab, true, None);
         let local_shell = MenuItem::with_id(
             "mistterm.terminal.local_shell",
             l.local_shell,
@@ -223,12 +228,8 @@ impl NativeAppMenu {
                 Code::KeyB,
             )),
         );
-        let merge_split = MenuItem::with_id(
-            "mistterm.terminal.merge_split",
-            l.merge_split,
-            true,
-            None,
-        );
+        let merge_split =
+            MenuItem::with_id("mistterm.terminal.merge_split", l.merge_split, true, None);
         let import_ssh =
             MenuItem::with_id("mistterm.terminal.import_ssh", l.import_ssh, true, None);
         let import_foreign = MenuItem::with_id(
@@ -237,26 +238,12 @@ impl NativeAppMenu {
             true,
             None,
         );
-        let close_tab = MenuItem::with_id(
-            "mistterm.terminal.close_tab",
-            l.close_tab,
-            true,
-            None,
-        );
-        let disconnect = MenuItem::with_id(
-            "mistterm.terminal.disconnect",
-            l.disconnect,
-            true,
-            None,
-        );
-        let reconnect =
-            MenuItem::with_id("mistterm.terminal.reconnect", l.reconnect, true, None);
-        let batch_exec = MenuItem::with_id(
-            "mistterm.terminal.batch_exec",
-            l.batch_exec,
-            true,
-            None,
-        );
+        let close_tab = MenuItem::with_id("mistterm.terminal.close_tab", l.close_tab, true, None);
+        let disconnect =
+            MenuItem::with_id("mistterm.terminal.disconnect", l.disconnect, true, None);
+        let reconnect = MenuItem::with_id("mistterm.terminal.reconnect", l.reconnect, true, None);
+        let batch_exec =
+            MenuItem::with_id("mistterm.terminal.batch_exec", l.batch_exec, true, None);
         terminal_menu.append(&new_session)?;
         terminal_menu.append(&new_tab)?;
         terminal_menu.append(&local_shell)?;
@@ -282,18 +269,8 @@ impl NativeAppMenu {
         edit.append(&PredefinedMenuItem::undo(Some(l.undo)))?;
         edit.append(&PredefinedMenuItem::redo(Some(l.redo)))?;
         edit.append(&PredefinedMenuItem::separator())?;
-        let copy_terminal = MenuItem::with_id(
-            "mistterm.edit.copy_terminal",
-            l.copy,
-            true,
-            None,
-        );
-        let paste_terminal = MenuItem::with_id(
-            "mistterm.edit.paste_terminal",
-            l.paste,
-            true,
-            None,
-        );
+        let copy_terminal = MenuItem::with_id("mistterm.edit.copy_terminal", l.copy, true, None);
+        let paste_terminal = MenuItem::with_id("mistterm.edit.paste_terminal", l.paste, true, None);
         let select_terminal = MenuItem::with_id(
             "mistterm.edit.select_all_terminal",
             l.select_all,
@@ -307,33 +284,32 @@ impl NativeAppMenu {
         edit.append(&paste_terminal)?;
         edit.append(&select_terminal)?;
         edit.append(&PredefinedMenuItem::separator())?;
-        let terminal_search = MenuItem::with_id(
-            "mistterm.edit.find",
-            l.find_in_terminal,
-            true,
-            None,
-        );
+        let terminal_search =
+            MenuItem::with_id("mistterm.edit.find", l.find_in_terminal, true, None);
         edit.append(&terminal_search)?;
 
         // ── 视图：布局 / 面板 / 外观 ──
         let view = Submenu::new(l.view_menu, true);
-        let toggle_sidebar =
-            MenuItem::with_id("mistterm.view.toggle_sidebar", l.collapse_sidebar, true, None);
+        let toggle_sidebar = MenuItem::with_id(
+            "mistterm.view.toggle_sidebar",
+            l.collapse_sidebar,
+            true,
+            None,
+        );
         let toggle_activity_rail = MenuItem::with_id(
             "mistterm.view.toggle_activity_rail",
             l.hide_activity_rail,
             true,
             Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyB)),
         );
-        let toggle_maximize =
-            MenuItem::with_id("mistterm.view.toggle_maximize", l.maximize_window, true, None);
-        let sftp_panel = CheckMenuItem::with_id(
-            "mistterm.view.panel.sftp",
-            l.sftp_panel,
+        let toggle_maximize = MenuItem::with_id(
+            "mistterm.view.toggle_maximize",
+            l.maximize_window,
             true,
-            false,
             None,
         );
+        let sftp_panel =
+            CheckMenuItem::with_id("mistterm.view.panel.sftp", l.sftp_panel, true, false, None);
         let fragment_panel = CheckMenuItem::with_id(
             "mistterm.view.panel.fragments",
             l.fragment_panel,
@@ -348,8 +324,7 @@ impl NativeAppMenu {
             false,
             None,
         );
-        let (theme_submenu, theme_items) =
-            build_theme_submenu(theme_display_names, l.theme_menu)?;
+        let (theme_submenu, theme_items) = build_theme_submenu(theme_display_names, l.theme_menu)?;
         view.append(&toggle_activity_rail)?;
         view.append(&toggle_sidebar)?;
         view.append(&toggle_maximize)?;
@@ -362,18 +337,8 @@ impl NativeAppMenu {
 
         // ── 团队 ──
         let team_menu = Submenu::new(l.team_menu, true);
-        let team_sign_in = MenuItem::with_id(
-            "mistterm.team.sign_in",
-            l.team_sign_in,
-            true,
-            None,
-        );
-        let team_members = MenuItem::with_id(
-            "mistterm.team.members",
-            l.team_members,
-            true,
-            None,
-        );
+        let team_sign_in = MenuItem::with_id("mistterm.team.sign_in", l.team_sign_in, true, None);
+        let team_members = MenuItem::with_id("mistterm.team.members", l.team_members, true, None);
         let cloud = MenuItem::with_id("mistterm.team.cloud", l.cloud_sync, true, None);
         team_menu.append(&team_sign_in)?;
         team_menu.append(&team_members)?;
@@ -432,6 +397,26 @@ impl NativeAppMenu {
         // 4. 账号与数据
         tools.append(&credentials)?;
         tools.append(&session_logs)?;
+        // #535：片段快捷键必须挂在 NSMenu 上。AppKit 在窗口层匹配 keyEquivalent，
+        // 按键到不了 egui 的 `poll_fragment_shortcut`。子菜单对用户隐藏，不新增可见文案。
+        let fragment_shortcut_menu = Submenu::with_id(
+            "mistterm.tools.fragment_shortcut_menu",
+            FRAGMENT_SHORTCUT_HIDDEN_TITLE,
+            true,
+        );
+        let mut fragment_shortcut_slots: Vec<MenuItem> =
+            Vec::with_capacity(FRAGMENT_SHORTCUT_SLOT_COUNT);
+        for i in 0..FRAGMENT_SHORTCUT_SLOT_COUNT {
+            let item = MenuItem::with_id(
+                format!("{FRAGMENT_SHORTCUT_SLOT_PREFIX}{i}"),
+                FRAGMENT_SHORTCUT_HIDDEN_TITLE,
+                true,
+                None,
+            );
+            fragment_shortcut_menu.append(&item)?;
+            fragment_shortcut_slots.push(item);
+        }
+        tools.append(&fragment_shortcut_menu)?;
 
         // ── 帮助 ──
         let help = Submenu::new(l.help_menu, true);
@@ -449,8 +434,12 @@ impl NativeAppMenu {
             true,
             None,
         );
-        let help_report_issue =
-            MenuItem::with_id("mistterm.help.report_issue", l.help_report_issue, true, None);
+        let help_report_issue = MenuItem::with_id(
+            "mistterm.help.report_issue",
+            l.help_report_issue,
+            true,
+            None,
+        );
         let diagnostics_menu = Submenu::new(l.diagnostics, true);
         let open_crash_reports = MenuItem::with_id(
             "mistterm.help.crash_reports",
@@ -491,6 +480,7 @@ impl NativeAppMenu {
         root.append(&help)?;
 
         root.init_for_nsapp();
+        hide_nsmenu_items_with_title(FRAGMENT_SHORTCUT_HIDDEN_TITLE);
         super::macos_app_name::fix_menu_bar_application_title();
         let _ = help.set_as_help_menu_for_nsapp();
 
@@ -555,6 +545,10 @@ impl NativeAppMenu {
             open_hang_reports,
             help_about,
             last_lang: Some(lang),
+            _fragment_shortcut_menu: fragment_shortcut_menu,
+            fragment_shortcut_slots,
+            fragment_shortcut_assignment: vec![None; FRAGMENT_SHORTCUT_SLOT_COUNT],
+            fragment_shortcut_signature: None,
             local_shell_accel_armed: true,
         })
     }
@@ -574,7 +568,9 @@ impl NativeAppMenu {
         let _ = self.merge_split.set_text(l.merge_split);
         let _ = self.broadcast_input.set_text(l.broadcast_input);
         let _ = self.import_ssh.set_text(l.import_ssh);
-        let _ = self.import_foreign.set_text(format!("{}…", l.import_foreign));
+        let _ = self
+            .import_foreign
+            .set_text(format!("{}…", l.import_foreign));
         let _ = self.close_tab.set_text(l.close_tab);
         let _ = self.disconnect.set_text(l.disconnect);
         let _ = self.reconnect.set_text(l.reconnect);
@@ -694,14 +690,154 @@ impl NativeAppMenu {
         }
     }
 
-    pub fn drain_actions(&self) -> Vec<MacMenuAction> {
-        let mut out = Vec::new();
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if let Some(action) = action_for_id(event.id.as_ref()) {
-                out.push(action);
+    /// #535：把已保存的片段快捷键挂到隐藏菜单槽上（或在库打开时摘掉）。
+    ///
+    /// AppKit 在窗口层匹配 keyEquivalent，按键到不了 `poll_fragment_shortcut`。
+    /// 与 ⌘C/⌘V、#519 的 ⌘⌥T 同一条菜单路径。命令片段库打开时必须摘掉，
+    /// 否则录制也收不到 Event::Key。
+    pub fn sync_fragment_shortcuts(&mut self, armed: bool, store: &FragmentShortcutStore) {
+        let mut snapshot: Vec<(String, FragmentShortcut)> = store
+            .bindings
+            .iter()
+            .map(|(id, sc)| (id.clone(), sc.clone()))
+            .collect();
+        snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+        let sig = (armed, snapshot.clone());
+        if self.fragment_shortcut_signature.as_ref() == Some(&sig) {
+            return;
+        }
+
+        for slot in &self.fragment_shortcut_slots {
+            let _ = slot.set_accelerator(None);
+        }
+        // muda 0.19 的 set_accelerator(None) 不会清 NSMenuItem.keyEquivalent。
+        clear_all_key_equivalents_with_title(FRAGMENT_SHORTCUT_HIDDEN_TITLE);
+        self.fragment_shortcut_assignment.fill(None);
+
+        if armed {
+            let mut slot = 0usize;
+            for (id, sc) in &snapshot {
+                if slot >= self.fragment_shortcut_slots.len() {
+                    break;
+                }
+                let Some(spec) = macos_key_equivalent_spec(sc) else {
+                    continue;
+                };
+                let Some(accel) = accelerator_from_spec(&spec) else {
+                    continue;
+                };
+                if self.fragment_shortcut_slots[slot]
+                    .set_accelerator(Some(accel))
+                    .is_ok()
+                {
+                    self.fragment_shortcut_assignment[slot] = Some(id.clone());
+                    slot += 1;
+                }
             }
         }
-        out
+        hide_nsmenu_items_with_title(FRAGMENT_SHORTCUT_HIDDEN_TITLE);
+        self.fragment_shortcut_signature = Some(sig);
+    }
+
+    pub fn drain_events(&self) -> NativeMenuEvents {
+        let mut actions = Vec::new();
+        let mut fragment_ids = Vec::new();
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            let id = event.id.as_ref();
+            if let Some(rest) = id.strip_prefix(FRAGMENT_SHORTCUT_SLOT_PREFIX) {
+                if let Ok(idx) = rest.parse::<usize>() {
+                    if let Some(Some(fid)) = self.fragment_shortcut_assignment.get(idx) {
+                        fragment_ids.push(fid.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(action) = action_for_id(id) {
+                actions.push(action);
+            }
+        }
+        NativeMenuEvents {
+            actions,
+            fragment_ids,
+        }
+    }
+}
+
+/// 一次菜单事件抽取：内置菜单动作 + 命中的片段 id。
+pub struct NativeMenuEvents {
+    pub actions: Vec<MacMenuAction>,
+    pub fragment_ids: Vec<String>,
+}
+
+fn accelerator_from_spec(
+    spec: &crate::core::fragment_shortcuts::MacosKeyEquivalentSpec,
+) -> Option<Accelerator> {
+    let mut parts: Vec<&str> = Vec::new();
+    if spec.command {
+        parts.push("super");
+    }
+    if spec.ctrl {
+        parts.push("control");
+    }
+    if spec.alt {
+        parts.push("alt");
+    }
+    if spec.shift {
+        parts.push("shift");
+    }
+    parts.push(spec.code_name);
+    Accelerator::try_from(parts.join("+")).ok()
+}
+
+fn hide_nsmenu_items_with_title(item_title: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return;
+    };
+    hide_matching_items(&main_menu, item_title);
+}
+
+fn hide_matching_items(menu: &NSMenu, item_title: &str) {
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else {
+            continue;
+        };
+        if item.title().to_string() == item_title {
+            item.setHidden(true);
+        }
+        if let Some(submenu) = item.submenu() {
+            hide_matching_items(&submenu, item_title);
+        }
+    }
+}
+
+fn clear_all_key_equivalents_with_title(item_title: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return;
+    };
+    clear_all_matching_key_equivalents(&main_menu, item_title);
+}
+
+fn clear_all_matching_key_equivalents(menu: &NSMenu, item_title: &str) {
+    let empty = NSString::from_str("");
+    for i in 0..menu.numberOfItems() {
+        let Some(item) = menu.itemAtIndex(i) else {
+            continue;
+        };
+        if item.title().to_string() == item_title {
+            item.setKeyEquivalent(&empty);
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+        }
+        if let Some(submenu) = item.submenu() {
+            clear_all_matching_key_equivalents(&submenu, item_title);
+        }
     }
 }
 
@@ -774,9 +910,13 @@ fn action_for_id(id: &str) -> Option<MacMenuAction> {
         "mistterm.app.check_updates" => Some(MacMenuAction::CheckForUpdates),
         "mistterm.app.preferences" => Some(MacMenuAction::Preferences),
         "mistterm.app.quit" => Some(MacMenuAction::Quit),
-        "mistterm.terminal.import_ssh" | "mistterm.file.import_ssh" => Some(MacMenuAction::ImportSsh),
+        "mistterm.terminal.import_ssh" | "mistterm.file.import_ssh" => {
+            Some(MacMenuAction::ImportSsh)
+        }
         "mistterm.terminal.import_foreign" => Some(MacMenuAction::ImportForeign),
-        "mistterm.terminal.new_session" | "mistterm.file.new_session" => Some(MacMenuAction::NewSession),
+        "mistterm.terminal.new_session" | "mistterm.file.new_session" => {
+            Some(MacMenuAction::NewSession)
+        }
         "mistterm.terminal.new_tab" => Some(MacMenuAction::NewTab),
         "mistterm.terminal.local_shell" => Some(MacMenuAction::LocalShell),
         "mistterm.terminal.split_horizontal" => Some(MacMenuAction::SplitHorizontal),
@@ -784,8 +924,12 @@ fn action_for_id(id: &str) -> Option<MacMenuAction> {
         "mistterm.terminal.merge_split" => Some(MacMenuAction::MergeSplit),
         "mistterm.terminal.broadcast" => Some(MacMenuAction::ToggleBroadcast),
         "mistterm.terminal.close_tab" | "mistterm.file.close_tab" => Some(MacMenuAction::CloseTab),
-        "mistterm.terminal.disconnect" | "mistterm.file.disconnect" => Some(MacMenuAction::DisconnectSsh),
-        "mistterm.terminal.reconnect" | "mistterm.file.reconnect" => Some(MacMenuAction::ReconnectTab),
+        "mistterm.terminal.disconnect" | "mistterm.file.disconnect" => {
+            Some(MacMenuAction::DisconnectSsh)
+        }
+        "mistterm.terminal.reconnect" | "mistterm.file.reconnect" => {
+            Some(MacMenuAction::ReconnectTab)
+        }
         "mistterm.edit.copy_terminal" => Some(MacMenuAction::CopyTerminal),
         "mistterm.edit.paste_terminal" => Some(MacMenuAction::PasteToTerminal),
         "mistterm.edit.select_all_terminal" => Some(MacMenuAction::SelectAllTerminal),
@@ -802,7 +946,9 @@ fn action_for_id(id: &str) -> Option<MacMenuAction> {
         "mistterm.tools.send_sequences" => Some(MacMenuAction::SendSequences),
         "mistterm.tools.command_history" => Some(MacMenuAction::CommandHistory),
         "mistterm.tools.paste_history" => Some(MacMenuAction::PasteHistory),
-        "mistterm.terminal.batch_exec" | "mistterm.tools.batch_exec" => Some(MacMenuAction::BatchExec),
+        "mistterm.terminal.batch_exec" | "mistterm.tools.batch_exec" => {
+            Some(MacMenuAction::BatchExec)
+        }
         "mistterm.tools.credentials" => Some(MacMenuAction::CredentialPanel),
         "mistterm.team.sign_in" | "mistterm.tools.team_account" => Some(MacMenuAction::TeamAccount),
         "mistterm.team.members" => Some(MacMenuAction::TeamMembers),
@@ -817,11 +963,10 @@ fn action_for_id(id: &str) -> Option<MacMenuAction> {
         "mistterm.help.report_issue" => Some(MacMenuAction::HelpReportIssue),
         "mistterm.help.crash_reports" => Some(MacMenuAction::OpenCrashReports),
         "mistterm.help.hang_reports" => Some(MacMenuAction::OpenHangReports),
-        _ if id.starts_with("mistterm.view.theme.") => {
-            id.strip_prefix("mistterm.view.theme.")
-                .and_then(|n| n.parse().ok())
-                .map(MacMenuAction::Theme)
-        }
+        _ if id.starts_with("mistterm.view.theme.") => id
+            .strip_prefix("mistterm.view.theme.")
+            .and_then(|n| n.parse().ok())
+            .map(MacMenuAction::Theme),
         _ => None,
     }
 }
