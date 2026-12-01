@@ -37,7 +37,7 @@ impl CredentialCategory {
             CredentialCategory::Server => "服务器账号",
             CredentialCategory::Database => "数据库",
             CredentialCategory::SshKey => "SSH 密钥",
-            CredentialCategory::Api => "API / 令牌",
+            CredentialCategory::Api => "接口",
             CredentialCategory::Other => "其他",
         }
     }
@@ -93,7 +93,7 @@ impl CredentialAuthKind {
         match self {
             CredentialAuthKind::Password => "密码",
             CredentialAuthKind::SshKey => "SSH 密钥",
-            CredentialAuthKind::Token => "令牌 / API Key",
+            CredentialAuthKind::Token => "令牌",
         }
     }
 }
@@ -496,7 +496,7 @@ mod tests {
         for (v, expect) in &[
             (Password, "密码"),
             (SshKey, "SSH 密钥"),
-            (Token, "令牌 / API Key"),
+            (Token, "令牌"),
         ] {
             assert_eq!(v.label_zh(), *expect);
         }

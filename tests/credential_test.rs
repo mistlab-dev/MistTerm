@@ -12,7 +12,7 @@ fn credential_category_labels() {
     assert_eq!(CredentialCategory::Server.label_zh(), "服务器账号");
     assert_eq!(CredentialCategory::Database.label_zh(), "数据库");
     assert_eq!(CredentialCategory::SshKey.label_zh(), "SSH 密钥");
-    assert_eq!(CredentialCategory::Api.label_zh(), "API / 令牌");
+    assert_eq!(CredentialCategory::Api.label_zh(), "接口");
     assert_eq!(CredentialCategory::Other.label_zh(), "其他");
 }
 
@@ -86,7 +86,7 @@ fn secret_backend_local_encrypted_serde() {
 fn credential_auth_kind_labels() {
     assert_eq!(CredentialAuthKind::Password.label_zh(), "密码");
     assert_eq!(CredentialAuthKind::SshKey.label_zh(), "SSH 密钥");
-    assert_eq!(CredentialAuthKind::Token.label_zh(), "令牌 / API Key");
+    assert_eq!(CredentialAuthKind::Token.label_zh(), "令牌");
 }
 
 #[test]
