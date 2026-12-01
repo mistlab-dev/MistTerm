@@ -1580,80 +1580,20 @@ impl RuleManagerDialog {
             }
             ui.add_space(theme.spacing_sm());
             let combo_w = (width * 0.3).clamp(110.0, 190.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    crate::ui::chrome::form_field_label(
-                        ui,
-                        theme,
-                        crate::i18n::tr(ctx, "Match mode", "匹配方式"),
-                    );
-                    let selected = cmd_match_type_label(ctx, &self.cmd_match_type);
-                    crate::ui::chrome::form_combo(
-                        ui,
-                        theme,
-                        "cmd_rule_match_type",
-                        selected,
-                        combo_w,
-                        |ui| {
-                            for mt in ["regex", "prefix", "contains", "exact"] {
-                                ui.selectable_value(
-                                    &mut self.cmd_match_type,
-                                    mt.to_string(),
-                                    cmd_match_type_label(ctx, mt),
-                                );
-                            }
-                        },
-                    );
-                });
-                ui.vertical(|ui| {
-                    crate::ui::chrome::form_field_label(
-                        ui,
-                        theme,
-                        crate::i18n::tr(ctx, "Action", "动作"),
-                    );
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr(
-                            ctx,
-                            "What to do on match",
-                            "命中后怎么做",
-                        ))
-                        .size(theme.font_size_caption())
-                        .color(theme.text_tertiary()),
-                    );
-                    let selected = cmd_action_label(ctx, &self.cmd_action);
-                    crate::ui::chrome::form_combo(
-                        ui,
-                        theme,
-                        "cmd_rule_action",
-                        selected,
-                        combo_w,
-                        |ui| {
-                            for action in ["block", "confirm", "alert", "allow"] {
-                                ui.selectable_value(
-                                    &mut self.cmd_action,
-                                    action.to_string(),
-                                    cmd_action_label(ctx, action),
-                                );
-                            }
-                        },
-                    );
-                });
-                ui.vertical(|ui| {
-                    let mut enabled = self.cmd_enabled;
-                    crate::ui::chrome::form_field_label(ui, theme, "");
-                    if crate::ui::chrome::form_checkbox(
-                        ui,
-                        theme,
-                        &mut enabled,
-                        crate::i18n::tr(ctx, "Enabled", "启用"),
-                    )
-                    .changed()
-                    {
-                        self.cmd_enabled = enabled;
-                        self.confirm_reset = false;
-                    }
-                });
-            });
+            // #539：标签同一行、说明在动作标签和下拉之间、两个下拉与「启用」同一行居中。
+            if paint_cmd_match_action_row(
+                ui,
+                theme,
+                ctx,
+                &mut self.cmd_match_type,
+                &mut self.cmd_action,
+                &mut self.cmd_enabled,
+                combo_w,
+            )
+            .enabled_changed
+            {
+                self.confirm_reset = false;
+            }
             ui.add_space(theme.spacing_sm());
             crate::ui::chrome::form_control_row(ui, theme, |ui| {
                 crate::ui::chrome::form_inline_label(
@@ -3293,6 +3233,131 @@ fn import_status(ctx: &egui::Context, report: &ImportReport) -> String {
     parts.join(" ")
 }
 
+/// #539 本地命令检查个人规则：匹配方式 / 动作一行的几何，供布局单测使用。
+#[derive(Clone, Copy, Debug)]
+struct CmdMatchActionRowRects {
+    match_label: egui::Rect,
+    action_label: egui::Rect,
+    action_hint: egui::Rect,
+    match_combo: egui::Rect,
+    action_combo: egui::Rect,
+    enabled: egui::Rect,
+}
+
+struct CmdMatchActionRowPaint {
+    rects: CmdMatchActionRowRects,
+    enabled_changed: bool,
+}
+
+/// 按锁定结构画「匹配方式 / 动作 / 启用」：
+/// 两个标签同一行；「命中后怎么做」在动作标签下、下拉上；
+/// 两个下拉同一行且同高；「启用」在动作下拉右侧，与两个下拉垂直居中。
+fn paint_cmd_match_action_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    ctx: &egui::Context,
+    match_type: &mut String,
+    action: &mut String,
+    enabled: &mut bool,
+    combo_w: f32,
+) -> CmdMatchActionRowPaint {
+    let combo_w = combo_w.max(48.0);
+    let match_label_text = crate::i18n::tr(ctx, "Match mode", "匹配方式");
+    let action_label_text = crate::i18n::tr(ctx, "Action", "动作");
+    let hint_text = crate::i18n::tr(ctx, "What to do on match", "命中后怎么做");
+    let enabled_text = crate::i18n::tr(ctx, "Enabled", "启用");
+
+    let col_h = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(theme.font_size_form_label() + 4.0);
+
+    let mut match_label = egui::Rect::NOTHING;
+    let mut action_label = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        match_label = ui
+            .allocate_ui(egui::vec2(combo_w, col_h), |ui| {
+                ui.set_width(combo_w);
+                ui.add(
+                    egui::Label::new(crate::ui::chrome::rich_form_label(theme, &match_label_text))
+                        .selectable(false),
+                )
+                .rect
+            })
+            .inner;
+        action_label = ui
+            .add(
+                egui::Label::new(crate::ui::chrome::rich_form_label(
+                    theme,
+                    &action_label_text,
+                ))
+                .selectable(false),
+            )
+            .rect;
+    });
+
+    let mut action_hint = egui::Rect::NOTHING;
+    ui.horizontal(|ui| {
+        // 与标签行、下拉行同一列宽，保留 horizontal 的 item_spacing。
+        ui.allocate_exact_size(egui::vec2(combo_w, 1.0), egui::Sense::hover());
+        action_hint = ui
+            .label(
+                egui::RichText::new(hint_text)
+                    .size(theme.font_size_caption())
+                    .color(theme.text_tertiary()),
+            )
+            .rect;
+    });
+
+    let mut match_combo = egui::Rect::NOTHING;
+    let mut action_combo = egui::Rect::NOTHING;
+    let mut enabled_rect = egui::Rect::NOTHING;
+    let mut enabled_changed = false;
+    // horizontal 默认垂直居中，保证「启用」与两个同高下拉对齐。
+    ui.horizontal(|ui| {
+        let selected = cmd_match_type_label(ctx, match_type);
+        match_combo = crate::ui::chrome::form_combo(
+            ui,
+            theme,
+            "cmd_rule_match_type",
+            selected,
+            combo_w,
+            |ui| {
+                for mt in ["regex", "prefix", "contains", "exact"] {
+                    ui.selectable_value(match_type, mt.to_string(), cmd_match_type_label(ctx, mt));
+                }
+            },
+        )
+        .response
+        .rect;
+        let selected = cmd_action_label(ctx, action);
+        action_combo =
+            crate::ui::chrome::form_combo(ui, theme, "cmd_rule_action", selected, combo_w, |ui| {
+                for value in ["block", "confirm", "alert", "allow"] {
+                    ui.selectable_value(action, value.to_string(), cmd_action_label(ctx, value));
+                }
+            })
+            .response
+            .rect;
+        let response = crate::ui::chrome::form_checkbox(ui, theme, enabled, enabled_text);
+        enabled_changed = response.changed();
+        enabled_rect = response.rect;
+    });
+
+    CmdMatchActionRowPaint {
+        rects: CmdMatchActionRowRects {
+            match_label,
+            action_label,
+            action_hint,
+            match_combo,
+            action_combo,
+            enabled: enabled_rect,
+        },
+        enabled_changed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3364,5 +3429,153 @@ mod tests {
         ));
         assert!(!simple);
         assert!(pattern.is_empty());
+    }
+
+    fn raw_input() -> egui::RawInput {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.inner_rect = Some(screen);
+            vp.native_pixels_per_point = Some(1.0);
+        }
+        input
+    }
+
+    fn run_pass_and_drop_textures(ctx: &egui::Context, f: impl FnMut(&egui::Context)) {
+        let mut output = ctx.run_pass(raw_input(), f);
+        output.textures_delta.clear();
+    }
+
+    fn ctx_with_ui_fonts(lang: crate::i18n::UiLanguage) -> egui::Context {
+        let ctx = egui::Context::default();
+        let _ = crate::platform::configure_egui_fonts(
+            &ctx,
+            crate::platform::TerminalFontPreset::Default,
+        );
+        crate::i18n::set_language(&ctx, lang);
+        run_pass_and_drop_textures(&ctx, |_| {});
+        ctx
+    }
+
+    fn paint_row_rects(
+        lang: crate::i18n::UiLanguage,
+        editor_width: f32,
+    ) -> super::CmdMatchActionRowRects {
+        let ctx = ctx_with_ui_fonts(lang);
+        let theme = crate::ui::theme::Theme::dark();
+        let combo_w = (editor_width * 0.3).clamp(110.0, 190.0);
+        let mut match_type = "regex".to_string();
+        let mut action = "confirm".to_string();
+        let mut enabled = true;
+        let mut rects = None;
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    ui.set_width(editor_width.max(280.0));
+                    rects = Some(
+                        super::paint_cmd_match_action_row(
+                            ui,
+                            &theme,
+                            ctx,
+                            &mut match_type,
+                            &mut action,
+                            &mut enabled,
+                            combo_w,
+                        )
+                        .rects,
+                    );
+                });
+            });
+        });
+        rects.expect("row must paint")
+    }
+
+    fn assert_cmd_match_action_row(lang: crate::i18n::UiLanguage, editor_width: f32) {
+        let r = paint_row_rects(lang, editor_width);
+        let same_row = 1.5;
+        assert!(
+            (r.match_label.top() - r.action_label.top()).abs() < same_row,
+            "{lang:?} labels must share a row: match={} action={}",
+            r.match_label,
+            r.action_label
+        );
+        assert!(
+            (r.match_combo.top() - r.action_combo.top()).abs() < same_row,
+            "{lang:?} combos must share a row: match={} action={}",
+            r.match_combo,
+            r.action_combo
+        );
+        assert!(
+            (r.match_combo.height() - r.action_combo.height()).abs() < 1.0,
+            "{lang:?} combos must be the same height: {} vs {}",
+            r.match_combo.height(),
+            r.action_combo.height()
+        );
+        assert!(
+            r.action_hint.top() + 0.5 >= r.action_label.bottom(),
+            "{lang:?} hint must sit below the action label: hint={} label={}",
+            r.action_hint,
+            r.action_label
+        );
+        assert!(
+            r.action_hint.bottom() <= r.action_combo.top() + 0.5,
+            "{lang:?} hint must sit above the action combo: hint={} combo={}",
+            r.action_hint,
+            r.action_combo
+        );
+        assert!(
+            r.enabled.top() + 0.5 >= r.action_hint.bottom(),
+            "{lang:?} Enabled must not share the hint row: enabled={} hint={}",
+            r.enabled,
+            r.action_hint
+        );
+        assert!(
+            r.enabled.left() + 0.5 >= r.action_combo.right(),
+            "{lang:?} Enabled must sit to the right of the action combo: enabled={} combo={}",
+            r.enabled,
+            r.action_combo
+        );
+        assert!(
+            (r.enabled.center().y - r.action_combo.center().y).abs() < 2.0,
+            "{lang:?} Enabled must be vertically centered with the combos: enabled={} combo={}",
+            r.enabled,
+            r.action_combo
+        );
+        assert!(
+            (r.enabled.center().y - r.match_combo.center().y).abs() < 2.0,
+            "{lang:?} Enabled must be vertically centered with the match combo: enabled={} combo={}",
+            r.enabled,
+            r.match_combo
+        );
+        assert!(
+            (r.match_label.left() - r.match_combo.left()).abs() < 2.0,
+            "{lang:?} match label should align with its combo: label={} combo={}",
+            r.match_label,
+            r.match_combo
+        );
+        assert!(
+            (r.action_label.left() - r.action_combo.left()).abs() < 2.0,
+            "{lang:?} action label should align with its combo: label={} combo={}",
+            r.action_label,
+            r.action_combo
+        );
+        assert!(
+            (r.action_hint.left() - r.action_combo.left()).abs() < 2.0,
+            "{lang:?} hint should align with the action combo: hint={} combo={}",
+            r.action_hint,
+            r.action_combo
+        );
+    }
+
+    #[test]
+    fn cmd_match_action_row_aligns_labels_combos_and_enabled() {
+        for lang in [crate::i18n::UiLanguage::Zh, crate::i18n::UiLanguage::En] {
+            for width in [280.0, 360.0, 520.0] {
+                assert_cmd_match_action_row(lang, width);
+            }
+        }
     }
 }
