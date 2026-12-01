@@ -155,10 +155,12 @@ impl MistTermApp {
 
         let nav_w = (ui.available_width() * 0.18).clamp(80.0, 120.0);
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 egui::vec2(nav_w, body_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, true);
                     ui.set_min_size(egui::vec2(nav_w, body_h));
                     ui.spacing_mut().item_spacing.y = theme.spacing_xs();
                     egui::ScrollArea::vertical()
@@ -183,15 +185,14 @@ impl MistTermApp {
                         });
                 },
             );
-            ui.add_space(theme.spacing_xs());
-            ui.separator();
-            ui.add_space(theme.spacing_xs());
+            crate::ui::chrome::split_pane_divider(ui, theme, body_h);
 
             let detail_w = ui.available_width().max(80.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(detail_w, body_h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, false);
                     ui.set_min_size(egui::vec2(detail_w, body_h));
                     let (en, zh) = PREFERENCES_NAV[selected];
                     ui.label(

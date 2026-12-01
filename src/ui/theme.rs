@@ -107,9 +107,16 @@ impl Theme {
         self.bg_tab_bar.to_color32()
     }
 
-    /// 顶栏 / 底栏 Panel 底色(与 Tab 条一致，必须不透明)
+    /// 顶栏 / 底栏 / 左边图标栏底色，必须不透明。
+    /// 菜单与标签栏共用此色，不拆成两套；相对终端底略提亮（浅色则略压暗），一眼可分。
+    /// 不改 [`bg_terminal`] / [`surface_terminal`]。
     pub fn chrome_bar_fill(&self) -> Color32 {
-        self.bg_tab_bar_color()
+        Self::lift_surface_from(
+            self.bg_tab_bar_color(),
+            self.bg_terminal_color(),
+            Self::CHROME_TERMINAL_MIN_CONTRAST,
+            Self::SURFACE_LIFT_MAX_DELTA,
+        )
     }
 
     /// 底栏等：保留少量垂直 margin，避免徽章/字被裁切。
@@ -264,7 +271,8 @@ impl Theme {
         self.bg_window_color()
     }
 
-    /// 顶栏 / 底栏 / Tab 条(= `bg_tab_bar`)
+    /// 标题条等抬升表面(= `bg_tab_bar`)。顶栏 / 标签栏 / 左边图标栏请用 [`chrome_bar_fill`]，
+    /// 那一档会相对终端底略提亮，并保持菜单与标签栏同色。
     #[inline]
     pub fn surface_elevated(&self) -> Color32 {
         self.bg_tab_bar_color()
@@ -280,10 +288,47 @@ impl Theme {
         }
     }
 
-    /// 终端区 / 激活 Tab(= `bg_terminal`)
+    /// 终端区 / 激活 Tab(= `bg_terminal`)。#533 不改此色，也不改左右分屏里两个终端的背景。
     #[inline]
     pub fn surface_terminal(&self) -> Color32 {
         self.bg_terminal_color()
+    }
+
+    /// 左右分栏的左栏（分类 / 列表）底色。相对面板正文略提亮（浅色则略压暗），空白处也能分清。
+    #[inline]
+    pub fn color_split_nav_fill(&self) -> Color32 {
+        Self::lift_surface_from(
+            self.surface_panel(),
+            self.color_split_detail_fill(),
+            Self::SPLIT_PANE_MIN_CONTRAST,
+            Self::SURFACE_LIFT_MAX_DELTA,
+        )
+    }
+
+    /// 左右分栏的右栏（内容 / 编辑区）底色，沿用面板正文，不改右 dock / 连接列表表面。
+    #[inline]
+    pub fn color_split_detail_fill(&self) -> Color32 {
+        self.surface_panel()
+    }
+
+    /// 左右分栏中缝。1 逻辑像素，颜色强于默认 `separator`，不另留空条。
+    #[inline]
+    pub fn color_split_pane_divider(&self) -> Color32 {
+        if self.is_light_theme() {
+            Color32::from_rgba_unmultiplied(0, 0, 0, 40)
+        } else if self.uses_modern_palette() {
+            self.fg_high_alpha(40)
+        } else if self.uses_solid_fg_palette() {
+            self.border_divider_color()
+        } else {
+            self.fg_high_alpha(36)
+        }
+    }
+
+    /// 左右分栏中缝宽度（逻辑 px）。
+    #[inline]
+    pub fn size_split_pane_divider_w(&self) -> f32 {
+        1.0
     }
 
     /// 正文 / 主标签
@@ -3013,6 +3058,60 @@ impl Theme {
         let adj = |v: u8| (i16::from(v) + delta).clamp(0, 255) as u8;
         Color32::from_rgb(adj(color.r()), adj(color.g()), adj(color.b()))
     }
+
+    /// 顶栏 / 左边图标栏相对终端底的最小表面对比（一眼可分，又不是换一套色板）。
+    const CHROME_TERMINAL_MIN_CONTRAST: f32 = 1.22;
+    /// 左右分栏两栏之间的最小表面对比。
+    const SPLIT_PANE_MIN_CONTRAST: f32 = 1.10;
+    /// 表面提亮 / 压暗的最大 RGB 步长，避免跨度过大。
+    const SURFACE_LIFT_MAX_DELTA: i16 = 24;
+
+    fn relative_luminance(color: Color32) -> f32 {
+        fn chan(c: u8) -> f32 {
+            let x = f32::from(c) / 255.0;
+            if x <= 0.03928 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * chan(color.r()) + 0.7152 * chan(color.g()) + 0.0722 * chan(color.b())
+    }
+
+    fn surface_contrast_ratio(a: Color32, b: Color32) -> f32 {
+        let l_a = Self::relative_luminance(a);
+        let l_b = Self::relative_luminance(b);
+        let (hi, lo) = if l_a > l_b { (l_a, l_b) } else { (l_b, l_a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    /// 把 `fill` 沿远离 `against` 的方向微调，直到表面对比达到 `min_ratio`，或达到 `max_delta`。
+    fn lift_surface_from(fill: Color32, against: Color32, min_ratio: f32, max_delta: i16) -> Color32 {
+        if Self::surface_contrast_ratio(fill, against) >= min_ratio {
+            return fill;
+        }
+        let fill_l = Self::relative_luminance(fill);
+        let against_l = Self::relative_luminance(against);
+        let step: i16 = if (fill_l - against_l).abs() < 1e-6 {
+            if against_l < 0.5 { 1 } else { -1 }
+        } else if fill_l > against_l {
+            1
+        } else {
+            -1
+        };
+        let mut c = fill;
+        for _ in 0..max_delta {
+            if Self::surface_contrast_ratio(c, against) >= min_ratio {
+                return c;
+            }
+            let next = Self::nudge_rgb(c, step);
+            if next == c {
+                break;
+            }
+            c = next;
+        }
+        c
+    }
     /// 顶栏菜单行(终端 / 编辑 / 视图 / 工具 / 帮助)
     pub fn menu_bar_height(&self) -> f32 {
         32.0
@@ -3410,6 +3509,9 @@ mod theme_semantic_tests {
             for (name, bg) in [
                 ("panel", theme.surface_panel()),
                 ("tab_bar", theme.surface_elevated()),
+                ("chrome", theme.chrome_bar_fill()),
+                ("split_nav", theme.color_split_nav_fill()),
+                ("split_detail", theme.color_split_detail_fill()),
             ] {
                 assert!(
                     contrast_ratio(theme.text_primary(), bg) >= 4.5,
@@ -3694,6 +3796,92 @@ mod theme_semantic_tests {
         assert_eq!(
             Theme::light().color_sftp_file_name(SftpFileTone::Code),
             egui::Color32::from_rgb(30, 64, 175)
+        );
+    }
+
+    #[test]
+    fn all_builtin_themes_chrome_contrasts_with_terminal() {
+        for theme in all_builtin_themes() {
+            let chrome = theme.chrome_bar_fill();
+            let terminal = theme.surface_terminal();
+            let cr = Theme::surface_contrast_ratio(chrome, terminal);
+            assert!(
+                cr >= Theme::CHROME_TERMINAL_MIN_CONTRAST,
+                "{}: chrome {:?} vs terminal {:?} contrast {:.3}",
+                theme.name,
+                chrome,
+                terminal,
+                cr
+            );
+            // 菜单行与标签栏必须同色。
+            assert_eq!(theme.frame_top_chrome().fill, chrome);
+            assert_eq!(theme.frame_chrome_bar().fill, chrome);
+            // 终端背景保持预设值，不被顶栏提亮连带改掉。
+            assert_eq!(terminal, theme.bg_terminal_color());
+        }
+        assert_eq!(
+            Theme::dark().bg_terminal_color(),
+            egui::Color32::from_rgb(18, 18, 18)
+        );
+        assert_eq!(
+            Theme::light().bg_terminal_color(),
+            egui::Color32::from_rgb(255, 255, 255)
+        );
+        assert_eq!(
+            Theme::ocean().bg_terminal_color(),
+            egui::Color32::from_rgb(30, 48, 66)
+        );
+        assert_eq!(
+            Theme::forest().bg_terminal_color(),
+            egui::Color32::from_rgb(26, 42, 35)
+        );
+    }
+
+    #[test]
+    fn forest_chrome_already_distinct_stays_on_tab_bar_token() {
+        let theme = Theme::forest();
+        assert_eq!(theme.chrome_bar_fill(), theme.bg_tab_bar_color());
+    }
+
+    #[test]
+    fn all_builtin_themes_split_panes_differ() {
+        for theme in all_builtin_themes() {
+            let nav = theme.color_split_nav_fill();
+            let detail = theme.color_split_detail_fill();
+            let cr = Theme::surface_contrast_ratio(nav, detail);
+            assert_ne!(nav, detail, "{}: split nav and detail must differ", theme.name);
+            assert!(
+                cr >= Theme::SPLIT_PANE_MIN_CONTRAST,
+                "{}: split nav {:?} vs detail {:?} contrast {:.3}",
+                theme.name,
+                nav,
+                detail,
+                cr
+            );
+            // 右栏沿用面板底，不改连接列表 / 右 dock 表面。
+            assert_eq!(detail, theme.surface_panel());
+            assert_eq!(detail, theme.color_panel_surface());
+            assert_eq!(theme.size_split_pane_divider_w(), 1.0);
+            let div = theme.color_split_pane_divider();
+            assert!(
+                Theme::surface_contrast_ratio(div, detail) >= 1.15
+                    || div.a() >= 36,
+                "{}: split divider {:?} too weak on {:?}",
+                theme.name,
+                div,
+                detail
+            );
+        }
+    }
+
+    #[test]
+    fn lift_surface_from_is_noop_when_already_distinct() {
+        let fill = egui::Color32::from_rgb(40, 60, 50);
+        let against = egui::Color32::from_rgb(26, 42, 35);
+        assert!(Theme::surface_contrast_ratio(fill, against) >= Theme::CHROME_TERMINAL_MIN_CONTRAST);
+        assert_eq!(
+            Theme::lift_surface_from(fill, against, Theme::CHROME_TERMINAL_MIN_CONTRAST, 24),
+            fill
         );
     }
 }

@@ -115,6 +115,23 @@ pub fn panel_header_divider(ui: &mut Ui, theme: &Theme) {
     );
 }
 
+/// 给已分配的左右分栏铺底色，空白处也有层次。不增加外边距，以免出现对比色空条。
+pub fn fill_split_pane(ui: &Ui, theme: &Theme, is_nav: bool) {
+    let fill = if is_nav {
+        theme.color_split_nav_fill()
+    } else {
+        theme.color_split_detail_fill()
+    };
+    ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+}
+
+/// 左右分栏 1px 中缝。
+pub fn split_pane_divider(ui: &mut Ui, theme: &Theme, height: f32) {
+    let w = theme.size_split_pane_divider_w();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, height.max(1.0)), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme.color_split_pane_divider());
+}
+
 
 /// 右侧 dock / 左侧连接栏外框：统一底色与内容区内边距。
 pub fn region_panel_frame(theme: &Theme) -> egui::Frame {

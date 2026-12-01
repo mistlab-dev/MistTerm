@@ -5320,7 +5320,7 @@ impl SftpPanel {
             );
             let (div, _) = ui.allocate_exact_size(egui::vec2(gap, panes_h), egui::Sense::hover());
             ui.painter()
-                .rect_filled(div, 0.0, theme.border_divider_color());
+                .rect_filled(div, 0.0, theme.color_split_pane_divider());
             ui.allocate_ui_with_layout(
                 egui::vec2(right_w, panes_h),
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -5623,6 +5623,7 @@ impl SftpPanel {
     ) {
         let _ = pane_h;
         ui.spacing_mut().item_spacing.y = 0.0;
+        crate::ui::chrome::fill_split_pane(ui, theme, true);
         let pane_w = Self::clip_flux_pane(ui);
         let local_cwd = self.local_cwd.clone();
         let local_hint = crate::platform::home_dir_display_hint();
@@ -5744,7 +5745,7 @@ impl SftpPanel {
         }
         let list_h = ui.available_height().max(72.0);
         let mut enter_local: Option<PathBuf> = None;
-        ui.visuals_mut().extreme_bg_color = theme.color_scroll_extreme_bg();
+        ui.visuals_mut().extreme_bg_color = theme.color_split_nav_fill();
         egui::ScrollArea::vertical()
             .id_salt("sftp_flux_local_list")
             .auto_shrink([false, false])
@@ -5823,6 +5824,7 @@ impl SftpPanel {
     ) {
         let _ = pane_h;
         ui.spacing_mut().item_spacing.y = 0.0;
+        crate::ui::chrome::fill_split_pane(ui, theme, false);
         let pane_w = Self::clip_flux_pane(ui);
         let remote_cwd = self.cwd.clone();
         let remote_edit_id = egui::Id::unique("sftp_flux_remote_path");
@@ -5964,7 +5966,7 @@ impl SftpPanel {
         }
         let list_h = ui.available_height().max(72.0);
         let mut enter_remote: Option<PathBuf> = None;
-        ui.visuals_mut().extreme_bg_color = theme.color_scroll_extreme_bg();
+        ui.visuals_mut().extreme_bg_color = theme.color_split_detail_fill();
         egui::ScrollArea::vertical()
             .id_salt("sftp_flux_remote_list")
             .auto_shrink([false, false])

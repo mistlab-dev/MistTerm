@@ -3,15 +3,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use eframe::egui;
 use crate::ui::file_dialog::FileDialog;
+use eframe::egui;
 
+use crate::core::session::SessionConfig;
 use crate::core::{
+    expand_command_template, expand_rhai_blocks, list_placeholder_keys, merge_rhai_context,
     validate_shortcut, FragmentManager, FragmentMergeReport, FragmentShortcut,
     FragmentShortcutStore, FragmentStats, FragmentVariable, ShortcutConflict, SortBy,
-    expand_command_template, expand_rhai_blocks, list_placeholder_keys, merge_rhai_context,
 };
-use crate::core::session::SessionConfig;
 use crate::i18n::{self, UiLanguage};
 use crate::ui::chrome;
 use crate::ui::layout_util::{
@@ -104,9 +104,17 @@ impl FragmentLibraryState {
         self.form_command = f.command.clone();
         self.form_category = f.category.clone();
         self.form_tags = f.tags.join(", ");
-        self.form_variables = f.variables.iter().map(|v| {
-            (v.name.clone(), v.description.clone(), v.default_value.clone().unwrap_or_default())
-        }).collect();
+        self.form_variables = f
+            .variables
+            .iter()
+            .map(|v| {
+                (
+                    v.name.clone(),
+                    v.description.clone(),
+                    v.default_value.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
         self.form_shortcut = shortcuts.get(&f.id).cloned();
         self.capturing_shortcut = false;
         self.shortcut_error.clear();
@@ -340,10 +348,16 @@ impl FragmentLibraryState {
                 let row_w = finite_content_width_inset(ui, 16.0, 680.0, 1150.0);
                 let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.set_min_width(row_w);
                     ui.set_min_height(body_h);
-                    ui.vertical(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_col, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        crate::ui::chrome::fill_split_pane(ui, theme, true);
                         ui.set_width(left_col);
+                        ui.set_min_height(body_h);
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "List", "列表")).strong());
                         ui.separator();
 
@@ -395,12 +409,19 @@ impl FragmentLibraryState {
                                     }
                                 }
                             });
-                    });
+                        },
+                    );
 
-                    ui.separator();
+                    crate::ui::chrome::split_pane_divider(ui, theme, body_h);
 
-                        ui.vertical(|ui| {
-                        ui.set_min_width((row_w - left_col - 12.0).max(200.0));
+                    let right_w = (row_w - left_col - theme.size_split_pane_divider_w()).max(200.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_w, body_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        crate::ui::chrome::fill_split_pane(ui, theme, false);
+                        ui.set_min_width(right_w);
+                        ui.set_min_height(body_h);
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "Edit", "编辑")).strong());
                         if self.editing_id.is_none() {
                             egui::Frame::NONE
