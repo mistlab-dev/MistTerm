@@ -36,7 +36,14 @@ fn merge_rhai_context_with_session() {
     assert_eq!(merged.get("port"), Some(&"22".into()));
     assert_eq!(merged.get("session"), Some(&"prod-server".into()));
     assert_eq!(merged.get("session_name"), Some(&"prod-server".into()));
-    assert_eq!(merged.get("name"), Some(&"prod-server".into()));
+    // #522: <name> / Rhai `name` must not auto-bind to the session name.
+    // Session name stays on `session` / `session_name` only; user-provided
+    // extras can still set `name` (see merge_rhai_context_user_overrides_session
+    // and src/core/fragment_expr.rs rhai_context_maps_session_aliases_but_not_name).
+    assert!(
+        !merged.contains_key("name"),
+        "<name> / Rhai name must not auto-bind to the session name"
+    );
 }
 
 #[test]
