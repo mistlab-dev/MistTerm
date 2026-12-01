@@ -549,7 +549,7 @@ impl MistTermApp {
                                             ui.painter().rect_filled(
                                                 tab_row_rect,
                                                 egui::CornerRadius::ZERO,
-                                                theme.color_panel_header_band_fill(),
+                                                theme.chrome_bar_fill(),
                                             );
                                             ui.set_clip_rect(tab_row_rect);
                                             ui.set_min_width(tab_row_w);

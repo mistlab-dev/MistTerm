@@ -919,10 +919,11 @@ impl Theme {
         }
     }
 
-    /// 面板标题条底(侧栏 / 右 dock / 居中弹窗共用)
+    /// 面板标题条底(侧栏 / 右 dock / 居中弹窗共用)。
+    /// 不是标签栏底：Linux 标签栏空区必须用 [`chrome_bar_fill`]，以免仍走旧 `bg_tab_bar`。
     #[inline]
     pub fn color_panel_header_band_fill(&self) -> Color32 {
-        // 略深于面板正文(= tab 条 / surface_elevated)，标题区与内容区有层次
+        // 略深于面板正文(= surface_elevated / bg_tab_bar)，标题区与内容区有层次
         self.surface_elevated()
     }
 
@@ -944,15 +945,16 @@ impl Theme {
         }
     }
 
-    /// 标签栏与终端之间的分隔线（比面板标题分隔更淡，避免「一道白杠」）。
+    /// 标签栏与终端之间的分隔线。
+    /// 须不透明：此线在终端正文之后重画，半透明叠在终端底上会变成近黑细线（暗夜约 RGB 27,27,27）。
+    /// 从 [`chrome_bar_fill`] 略抬/略压，与菜单、标签栏、左边图标栏同一套顶栏协调。
     #[inline]
     pub fn color_tab_bar_divider(&self) -> Color32 {
-        if self.uses_modern_palette() {
-            self.fg_high_alpha(10)
-        } else if self.is_light_theme() {
-            Color32::from_rgba_unmultiplied(0, 0, 0, 16)
+        let chrome = self.chrome_bar_fill();
+        if self.is_light_theme() {
+            Self::nudge_rgb(chrome, -16)
         } else {
-            self.fg_high_alpha(18)
+            Self::nudge_rgb(chrome, 8)
         }
     }
 
@@ -3882,6 +3884,29 @@ mod theme_semantic_tests {
         assert_eq!(
             Theme::lift_surface_from(fill, against, Theme::CHROME_TERMINAL_MIN_CONTRAST, 24),
             fill
+        );
+    }
+
+    #[test]
+    fn dark_tab_bar_token_must_use_chrome_not_header_band() {
+        let theme = Theme::dark();
+        // 回归：Linux 标签栏若误用 color_panel_header_band_fill，空区会停在旧 bg_tab_bar #141414。
+        assert_eq!(theme.color_panel_header_band_fill(), theme.bg_tab_bar_color());
+        assert_eq!(theme.color_panel_header_band_fill(), theme.surface_elevated());
+        assert_ne!(theme.chrome_bar_fill(), theme.color_panel_header_band_fill());
+        assert_eq!(theme.chrome_bar_fill(), egui::Color32::from_rgb(37, 37, 37));
+        assert_eq!(theme.bg_tab_bar_color(), egui::Color32::from_rgb(20, 20, 20));
+        assert_eq!(theme.bg_terminal_color(), egui::Color32::from_rgb(18, 18, 18));
+        let div = theme.color_tab_bar_divider();
+        assert_eq!(div.a(), 255, "tab/terminal divider must be opaque, got {div:?}");
+        assert_ne!(div, theme.surface_terminal());
+        assert_ne!(div, theme.chrome_bar_fill());
+        assert!(
+            Theme::surface_contrast_ratio(div, theme.surface_terminal())
+                >= Theme::CHROME_TERMINAL_MIN_CONTRAST,
+            "divider {:?} vs terminal contrast {:.3}",
+            div,
+            Theme::surface_contrast_ratio(div, theme.surface_terminal())
         );
     }
 }
