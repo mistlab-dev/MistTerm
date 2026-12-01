@@ -281,7 +281,7 @@ pub fn session_tab_chip(
         if theme.is_light_theme() {
             // 浅底上半透明叠色几乎看不出来(当前标签像没选中)；按比例混成实色。
             let t = a as f32 / 255.0 * 1.6;
-            let base = theme.bg_tab_bar_color();
+            let base = theme.chrome_bar_fill();
             let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
             Color32::from_rgb(mix(base.r(), c.r()), mix(base.g(), c.g()), mix(base.b(), c.b()))
         } else {

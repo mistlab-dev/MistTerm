@@ -102,35 +102,53 @@ impl SendSequenceDialog {
                     ui.add_space(theme.spacing_sm());
                     let content_w = crate::ui::layout_util::finite_content_width(ui);
                     ui.set_min_width(content_w);
+                    let body_h = (ui.available_height() - 48.0).max(200.0);
+                    let list_w = content_w * 0.34;
+                    let detail_w = content_w * 0.62;
                     ui.horizontal(|ui| {
-                        self.paint_list(ui, theme, ctx, store, content_w * 0.34);
-                        ui.separator();
-                        // #347 / #215：无选中且未点新建时不摊半残编辑表单。
-                        if self.selected_id.is_some() || self.drafting_new {
-                            self.paint_editor(
-                                ui,
-                                theme,
-                                ctx,
-                                store,
-                                content_w * 0.62,
-                                session_connected,
-                                replaying_id,
-                                &mut action,
-                            );
-                        } else {
-                            ui.vertical(|ui| {
-                                ui.set_width((content_w * 0.62).max(280.0));
-                                ui.label(
-                                    egui::RichText::new(crate::i18n::tr(
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(list_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                crate::ui::chrome::fill_split_pane(ui, theme, true);
+                                self.paint_list(ui, theme, ctx, store, list_w);
+                            },
+                        );
+                        crate::ui::chrome::split_pane_divider(ui, theme, body_h);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(detail_w, body_h),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                crate::ui::chrome::fill_split_pane(ui, theme, false);
+                                // #347 / #215：无选中且未点新建时不摊半残编辑表单。
+                                if self.selected_id.is_some() || self.drafting_new {
+                                    self.paint_editor(
+                                        ui,
+                                        theme,
                                         ctx,
-                                        "Select a sequence on the left, or create one with New.",
-                                        "在左侧选一条，或点「新建」开始编辑。",
-                                    ))
-                                    .size(theme.font_size_caption())
-                                    .color(theme.text_tertiary()),
-                                );
-                            });
-                        }
+                                        store,
+                                        detail_w,
+                                        session_connected,
+                                        replaying_id,
+                                        &mut action,
+                                    );
+                                } else {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(detail_w.max(280.0));
+                                        ui.label(
+                                            egui::RichText::new(crate::i18n::tr(
+                                                ctx,
+                                                "Select a sequence on the left, or create one with New.",
+                                                "在左侧选一条，或点「新建」开始编辑。",
+                                            ))
+                                            .size(theme.font_size_caption())
+                                            .color(theme.text_tertiary()),
+                                        );
+                                    });
+                                }
+                            },
+                        );
                     });
                     if !self.error.is_empty() {
                         ui.add_space(theme.spacing_sm());

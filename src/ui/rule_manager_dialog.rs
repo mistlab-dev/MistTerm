@@ -356,10 +356,28 @@ impl RuleManagerDialog {
         ui.add_space(theme.spacing_sm());
         let content_w = crate::ui::layout_util::finite_content_width(ui);
         ui.set_min_width(content_w);
+        let body_h = (ui.available_height() - 72.0).max(200.0);
+        let list_w = content_w * 0.32;
+        let detail_w = content_w * 0.64;
         ui.horizontal(|ui| {
-            self.paint_list(ui, theme, ctx, store, content_w * 0.32);
-            ui.separator();
-            self.paint_editor(ui, theme, ctx, store, content_w * 0.64);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, true);
+                    self.paint_list(ui, theme, ctx, store, list_w);
+                },
+            );
+            crate::ui::chrome::split_pane_divider(ui, theme, body_h);
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, false);
+                    self.paint_editor(ui, theme, ctx, store, detail_w);
+                },
+            );
         });
         if !self.error.is_empty() {
             ui.add_space(theme.spacing_sm());
@@ -2092,10 +2110,28 @@ impl RuleManagerDialog {
         ui.add_space(theme.spacing_sm());
         let content_w = crate::ui::layout_util::finite_content_width(ui);
         ui.set_min_width(content_w);
+        let body_h = (ui.available_height() - 72.0).max(200.0);
+        let list_w = content_w * 0.38;
+        let detail_w = content_w * 0.58;
         ui.horizontal(|ui| {
-            self.paint_link_list(ui, theme, ctx, store, content_w * 0.38);
-            ui.separator();
-            self.paint_link_editor(ui, theme, ctx, store, content_w * 0.58);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, true);
+                    self.paint_link_list(ui, theme, ctx, store, list_w);
+                },
+            );
+            crate::ui::chrome::split_pane_divider(ui, theme, body_h);
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_w, body_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    crate::ui::chrome::fill_split_pane(ui, theme, false);
+                    self.paint_link_editor(ui, theme, ctx, store, detail_w);
+                },
+            );
         });
         if !self.error.is_empty() {
             ui.add_space(theme.spacing_sm());
