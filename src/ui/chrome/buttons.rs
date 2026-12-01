@@ -259,7 +259,11 @@ pub fn sidebar_new_session_button(ui: &mut Ui, theme: &Theme) -> Response {
 pub fn panel_sort_chip_width(ui: &Ui, theme: &Theme, sort_label: &str) -> f32 {
     let icon_px = theme.size_icon_glyph();
     let pad = theme.spacing_panel_header_btn_pad_x();
-    let font = egui::FontId::proportional(theme.font_size_category_label());
+    // Must match `paint_icon_caption_row_in_rect` (`ui_font_id`).
+    // FontId::proportional is Geist-first; the chip paints with the CJK UI
+    // font, whose Latin glyphs (e.g. "Uses") are wider, so measuring with
+    // Proportional under-sized the chip and clipped the label (#531).
+    let font = crate::platform::ui_font_id(theme.font_size_category_label());
     let text_w = ui
         .painter()
         .layout_no_wrap(
@@ -269,7 +273,9 @@ pub fn panel_sort_chip_width(ui: &Ui, theme: &Theme, sort_label: &str) -> f32 {
         )
         .size()
         .x;
-    (icon_px + 4.0 + text_w + pad * 2.0).max(theme.size_panel_header_btn_min_w())
+    (icon_px + 4.0 + text_w + pad * 2.0)
+        .max(theme.size_panel_header_btn_min_w())
+        .ceil()
 }
 
 

@@ -269,6 +269,17 @@ pub fn panel_header_trailing_width_tools(
 }
 
 
+/// 筛选行里分段控件与排序芯片的宽度分配。
+///
+/// 排序芯片宽度优先保留，分段区吃掉剩余空间；两者加上间距后不超过 `row_w`，
+/// 避免「次数」/Uses 被右缘裁切（#531）。
+pub(crate) fn filter_chip_row_sort_allocation(row_w: f32, sort_w: f32, sort_gap: f32) -> (f32, f32) {
+    let sort_w = sort_w.max(0.0);
+    let gap = sort_gap.max(0.0);
+    let seg_w = (row_w - sort_w - gap).max(0.0);
+    (seg_w, sort_w)
+}
+
 /// 筛选芯片行 + 右侧排序芯片(同一行，不占额外表头行)
 pub struct FilterChipRowWithSortResult {
     pub picked: Option<String>,
@@ -289,7 +300,6 @@ pub fn filter_chip_row_with_sort(
         cycle_sort: false,
     };
     let chip_h = theme.size_panel_filter_chip_h();
-    let chip_gap = theme.spacing_panel_gap();
     let sort_gap = theme.spacing_filter_sort_gap();
 
     egui::Frame::NONE
@@ -301,74 +311,35 @@ pub fn filter_chip_row_with_sort(
         })
         .show(ui, |ui| {
             let row_w = ui.available_width().max(96.0);
-            // 所有主题都用胶囊分段 + 排序 chip 的布局(暗夜设计稿)。
-            if true {
-                let sort_w = panel_sort_chip_width(ui, theme, sort_chip_display);
-                ui.horizontal(|ui| {
-                    ui.set_max_width(row_w);
-                    ui.spacing_mut().item_spacing = egui::vec2(chip_gap, 0.0);
-                    let seg_w = (ui.available_width() - sort_w - sort_gap).max(96.0);
-                    ui.scope(|ui| {
-                        ui.set_max_width(seg_w);
+            let sort_w = panel_sort_chip_width(ui, theme, sort_chip_display);
+            let (seg_w, sort_w) = filter_chip_row_sort_allocation(row_w, sort_w, sort_gap);
+            // item_spacing must stay 0: the previous chip_gap spacing plus
+            // add_space(sort_gap) reserved too little for the sort chip and
+            // clipped 「次数」/Uses at the right edge (#531).
+            ui.horizontal(|ui| {
+                ui.set_max_width(row_w);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(seg_w);
+                    if seg_w > 0.0 {
                         if let Some(picked) = segmented_control_row(
                             ui,
                             theme,
                             chips,
                             active_value,
-                            Some(ui.available_width().max(96.0)),
+                            Some(seg_w),
                         ) {
                             out.picked = Some(picked);
                         }
-                    });
-                    ui.add_space(sort_gap);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(sort_w, chip_h),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if panel_sort_chip(
-                                ui,
-                                theme,
-                                sort_icon,
-                                sort_chip_display,
-                                sort_hover_tooltip,
-                            )
-                            .clicked()
-                            {
-                                out.cycle_sort = true;
-                            }
-                        },
-                    );
+                    }
                 });
-            } else {
-                let sort_w = panel_sort_chip_width(ui, theme, sort_chip_display);
-                ui.horizontal(|ui| {
-                    ui.set_max_width(row_w);
-                    ui.spacing_mut().item_spacing = egui::vec2(chip_gap, 0.0);
-                    let chips_w = (ui.available_width() - sort_w - sort_gap).max(96.0);
-                    ui.scope(|ui| {
-                        ui.set_max_width(chips_w);
-                        let n = chips.len().max(1) as f32;
-                        let max_w = theme.size_panel_filter_chip_max_w();
-                        let even_w = ((chips_w - chip_gap * (n - 1.0)) / n)
-                            .max(theme.size_panel_header_btn_min_w());
-                        let item_w = even_w.min(max_w);
-                        for (value, chip_label) in chips {
-                            let is_active = active_value == *value;
-                            if filter_chip_button(
-                                ui,
-                                theme,
-                                chip_label,
-                                is_active,
-                                egui::vec2(item_w, chip_h),
-                            )
-                            .clicked()
-                            {
-                                out.picked = Some((*value).to_string());
-                            }
-                        }
-                    });
+                if sort_gap > 0.0 && seg_w > 0.0 {
                     ui.add_space(sort_gap);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(sort_w, chip_h),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
                         if panel_sort_chip(
                             ui,
                             theme,
@@ -380,9 +351,9 @@ pub fn filter_chip_row_with_sort(
                         {
                             out.cycle_sort = true;
                         }
-                    });
-                });
-            }
+                    },
+                );
+            });
         });
     out
 }
@@ -598,9 +569,14 @@ pub fn segmented_control_row(
         seg_widths.push((text_w + item_pad_x * 2.0).max(44.0));
     }
     let inner_w: f32 = seg_widths.iter().sum();
-    let track_w = row_width
-        .unwrap_or(inner_w + track_pad * 2.0)
-        .max(inner_w + track_pad * 2.0);
+    // Honor the caller's allocation exactly: stretch when larger, shrink when
+    // smaller. Previously `.max(intrinsic)` overflowed the filter row and
+    // clipped the trailing sort chip (#531).
+    let intrinsic = inner_w + track_pad * 2.0;
+    let track_w = match row_width {
+        Some(w) => w.max(1.0),
+        None => intrinsic,
+    };
     let track_h = theme.size_panel_filter_chip_h() + track_pad * 2.0;
     let (track_rect, track_resp) =
         ui.allocate_exact_size(egui::vec2(track_w, track_h), Sense::hover());
@@ -1200,3 +1176,165 @@ pub use chrome_modal_actions::{
     ModalPrimaryButtonWithIcon, ModalPrimaryIconButton,
 };
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::filter_chip_row_sort_allocation;
+
+    #[test]
+    fn filter_chip_row_keeps_sort_chip_fully_inside_row() {
+        let gap = 8.0;
+        // Default right-dock content is well above this; also cover a tight row
+        // and a four-chip "常用 / Docker / K8s / 全部" style squeeze.
+        for (row_w, sort_w) in [
+            (272.0, 72.0),
+            (200.0, 80.0),
+            (160.0, 64.0),
+            (96.0, 70.0),
+        ] {
+            let (seg_w, reserved_sort) = filter_chip_row_sort_allocation(row_w, sort_w, gap);
+            assert!((reserved_sort - sort_w).abs() < 0.01, "sort chip must not shrink");
+            assert!(seg_w + gap + reserved_sort <= row_w + 0.01);
+            assert!(seg_w >= 0.0);
+        }
+    }
+
+    #[test]
+    fn filter_chip_row_reserves_uses_and_cjk_count_chip() {
+        // Approximate painted widths at 11px (caption) plus icon/pad; the
+        // exact font is covered by `panel_sort_chip_width` using `ui_font_id`.
+        // The invariant is: whatever the measured chip width, it is kept.
+        for label_w in [28.0 /* 次数 */, 40.0 /* Uses */] {
+            let sort_w = 18.0 + 4.0 + label_w + 6.0 * 2.0;
+            let (seg_w, reserved) = filter_chip_row_sort_allocation(240.0, sort_w, 8.0);
+            assert!((reserved - sort_w).abs() < 0.01);
+            assert!(seg_w + 8.0 + reserved <= 240.01);
+        }
+    }
+
+    fn raw_input() -> egui::RawInput {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        if let Some(vp) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            vp.inner_rect = Some(screen);
+            vp.native_pixels_per_point = Some(1.0);
+        }
+        input
+    }
+
+    fn run_pass_and_drop_textures(ctx: &egui::Context, f: impl FnMut(&egui::Context)) {
+        let mut output = ctx.run_pass(raw_input(), f);
+        output.textures_delta.clear();
+    }
+
+    fn ctx_with_ui_fonts() -> egui::Context {
+        let ctx = egui::Context::default();
+        let _ = crate::platform::configure_egui_fonts(
+            &ctx,
+            crate::platform::TerminalFontPreset::Default,
+        );
+        run_pass_and_drop_textures(&ctx, |_| {});
+        ctx
+    }
+
+    #[test]
+    fn panel_sort_chip_width_covers_ui_font_for_uses_and_count() {
+        let ctx = ctx_with_ui_fonts();
+        let theme = crate::ui::theme::Theme::dark();
+        let mut widths = Vec::new();
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                for label in ["次数", "Uses"] {
+                    let font = crate::platform::ui_font_id(theme.font_size_category_label());
+                    let text_w = ui
+                        .painter()
+                        .layout_no_wrap(
+                            label.to_owned(),
+                            font,
+                            theme.color_filter_chip_inactive_text(),
+                        )
+                        .size()
+                        .x;
+                    let needed = (theme.size_icon_glyph()
+                        + 4.0
+                        + text_w
+                        + theme.spacing_panel_header_btn_pad_x() * 2.0)
+                        .max(theme.size_panel_header_btn_min_w())
+                        .ceil();
+                    let w = crate::ui::chrome::panel_sort_chip_width(ui, &theme, label);
+                    widths.push((label, text_w, needed, w));
+                }
+                });
+            });
+        });
+        assert_eq!(widths.len(), 2);
+        for (label, text_w, needed, w) in widths {
+            assert!(
+                text_w > 0.0,
+                "{label} text must measure to a positive width"
+            );
+            assert!(
+                (w - needed).abs() < 0.01,
+                "{label}: chip width {w} must match painted ui_font width {needed} (text={text_w})"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_chip_row_keeps_sort_chip_inside_typical_dock_width() {
+        let ctx = ctx_with_ui_fonts();
+        let theme = crate::ui::theme::Theme::dark();
+        // 240px is a tight but realistic content width (min dock 280 minus pads).
+        const ROW_W: f32 = 240.0;
+        let cases: [(&str, &[(&str, &str)], &str); 2] = [
+            ("zh", &[("frequent", "常用"), ("all", "全部")], "次数"),
+            ("en", &[("frequent", "Pinned"), ("all", "All")], "Uses"),
+        ];
+        let mut results = Vec::new();
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                for (lang, chips, sort) in cases {
+                    let out = ui.allocate_ui_with_layout(
+                        egui::vec2(ROW_W, 40.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_max_width(ROW_W);
+                            let sort_w = crate::ui::chrome::panel_sort_chip_width(ui, &theme, sort);
+                            let _ = crate::ui::chrome::filter_chip_row_with_sort(
+                                ui,
+                                &theme,
+                                chips,
+                                "all",
+                                crate::ui::icons::IconId::SortUsage,
+                                sort,
+                                "hint",
+                            );
+                            (sort_w, ui.min_rect())
+                        },
+                    );
+                    results.push((lang, sort, out.inner.0, out.inner.1, out.response.rect));
+                }
+                });
+            });
+        });
+        assert_eq!(results.len(), 2);
+        for (lang, sort, sort_w, used, allotted) in results {
+            assert!(
+                sort_w > 1.0,
+                "{lang}/{sort}: sort chip width must be measured"
+            );
+            assert!(
+                used.max.x <= allotted.min.x + ROW_W + 1.0,
+                "{lang}/{sort}: row used right {} exceeds allocation {}+{ROW_W} (chip={sort_w})",
+                used.max.x,
+                allotted.min.x
+            );
+        }
+    }
+}

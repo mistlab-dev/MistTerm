@@ -296,9 +296,16 @@ pub fn show_right_dock_foreground_body<R>(
             );
             let mut body_ui =
                 ui.new_child(egui::UiBuilder::new().max_rect(local_inner).layout(egui::Layout::top_down(egui::Align::Min)));
-            body_ui.set_clip_rect(local_inner);
+            // Layout stays in `local_inner`. Clip to the shell (`paint`) so
+            // `frame_right_dock_header_band`'s negative outer margin can fill
+            // the dock's right edge instead of leaving a contrasting sliver
+            // past the close button (#531). Do not reserve a scrollbar gutter
+            // on the whole body: the command-snippet list hides its scrollbar,
+            // and other docks already shrink inside their own ScrollArea.
+            body_ui.set_clip_rect(paint.intersect(ui.clip_rect()));
             let cap = body_ui.available_width().max(48.0).min(body_w);
-            let w = crate::ui::layout_util::constrain_ui_to_right_dock_body(&mut body_ui, cap);
+            let w = crate::ui::layout_util::dock_scroll_content_width(&mut body_ui, cap);
+            body_ui.set_max_width(w);
             add_body(&mut body_ui, w)
         })
 }

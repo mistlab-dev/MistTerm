@@ -191,11 +191,10 @@ pub fn inset_slot_for_foreground_paint(
     if r.max.x > screen.max.x - inset {
         r.max.x = screen.max.x - inset;
     }
-    // 贴屏右缘时留 1px，避免壳层描边/内容被窗口裁切
-    const EDGE: f32 = 1.0;
-    if r.max.x > screen.max.x - EDGE {
-        r.max.x = screen.max.x - EDGE;
-    }
+    // #531: when inset is 0, stay flush with the window client edge. The
+    // shell stroke is drawn at max.x - 0.5, so it remains inside the client
+    // area. A reserved 1px gap here showed up as a contrasting empty strip
+    // outside the command-snippet close button.
     if r.max.x <= r.min.x {
         r.max.x = r.min.x + 48.0;
     }
@@ -886,5 +885,33 @@ mod tests {
         let paint = inset_slot_for_foreground_paint(slot, screen, inset);
         assert!((paint.max.x - (screen.max.x - inset)).abs() < 0.01);
         assert!(paint.max.x < slot.max.x);
+    }
+
+    #[test]
+    fn inset_slot_for_foreground_paint_zero_inset_is_flush_with_screen() {
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 600.0));
+        let slot = egui::Rect::from_min_max(egui::pos2(700.0, 28.0), egui::pos2(1000.0, 572.0));
+        let paint = inset_slot_for_foreground_paint(slot, screen, 0.0);
+        assert!(
+            (paint.max.x - screen.max.x).abs() < 0.01,
+            "paint.max.x={} screen.max.x={}",
+            paint.max.x,
+            screen.max.x
+        );
+    }
+
+    #[test]
+    fn right_dock_header_band_outer_margin_cancels_content_pad() {
+        let theme = Theme::dark();
+        let pad = theme.spacing_right_dock_pad_x();
+        let margin = theme.right_dock_content_margin();
+        assert!((margin.leftf() - pad).abs() < 0.01);
+        assert!((margin.rightf() - pad).abs() < 0.01);
+        let slot = egui::Rect::from_min_max(egui::pos2(100.0, 20.0), egui::pos2(400.0, 320.0));
+        let inner = right_dock_slot_content_rect(slot, &theme);
+        // Negative header-band outer margin is meant to recover this pad so
+        // the title fill reaches the shell's right edge (#531).
+        assert!(((inner.max.x + pad) - slot.max.x).abs() < 0.01);
+        assert!(((inner.min.x - pad) - slot.min.x).abs() < 0.01);
     }
 }
