@@ -133,6 +133,35 @@ pub fn split_pane_divider(ui: &mut Ui, theme: &Theme, height: f32) {
 }
 
 
+/// 抵消弹窗内容区左右 16px，让分栏底色铺到对话框内缘（#536）。
+pub fn show_split_manager_row<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    crate::ui::layout_util::show_split_row_bleed(ui, theme.spacing_modal_content_x(), add_contents)
+}
+
+/// 分栏的一列：铺底 + 16px 内容内边（#536）。左右两列须依次调用，避免同时捕获 `&mut self`。
+pub fn show_split_manager_pane(
+    ui: &mut Ui,
+    theme: &Theme,
+    width: f32,
+    body_h: f32,
+    is_nav: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, body_h),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            fill_split_pane(ui, theme, is_nav);
+            crate::ui::layout_util::show_split_pane_content(ui, add_contents);
+        },
+    );
+}
+
+
 /// 右侧 dock / 左侧连接栏外框：统一底色与内容区内边距。
 pub fn region_panel_frame(theme: &Theme) -> egui::Frame {
     theme.frame_region_panel()
@@ -992,6 +1021,7 @@ pub use chrome_menu::{
     apply_context_menu_style, apply_menu_popup_style, measure_popup_menu_row_width,
     menu_item_label, menu_item_label_accel, menu_item_label_accel_shift, menu_theme_check_slot,
     menu_theme_item, menu_toggle_item, popup_menu_button, popup_menu_button_accel,
+    preferences_nav_item,
     popup_menu_button_accel_shift, popup_menu_button_enabled, popup_menu_button_shortcut,
     popup_menu_button_shortcut_enabled, popup_menu_section_label, prime_menu_popup_width,
 };

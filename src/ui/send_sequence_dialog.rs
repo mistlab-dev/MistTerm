@@ -100,27 +100,35 @@ impl SendSequenceDialog {
                         .color(theme.text_tertiary()),
                     );
                     ui.add_space(theme.spacing_sm());
-                    let content_w = crate::ui::layout_util::finite_content_width(ui);
-                    ui.set_min_width(content_w);
                     let body_h = (ui.available_height() - 48.0).max(200.0);
-                    let list_w = content_w * 0.34;
-                    let detail_w = content_w * 0.62;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(list_w, body_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                crate::ui::chrome::fill_split_pane(ui, theme, true);
-                                self.paint_list(ui, theme, ctx, store, list_w);
-                            },
-                        );
-                        crate::ui::chrome::split_pane_divider(ui, theme, body_h);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(detail_w, body_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                crate::ui::chrome::fill_split_pane(ui, theme, false);
+                    crate::ui::chrome::show_split_manager_row(ui, theme, |ui| {
+                        let content_w = ui.available_width();
+                        ui.set_min_width(content_w);
+                        let list_w = content_w * 0.34;
+                        let detail_w = (content_w
+                            - list_w
+                            - theme.size_split_pane_divider_w())
+                            .max(200.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            crate::ui::chrome::show_split_manager_pane(
+                                ui,
+                                theme,
+                                list_w,
+                                body_h,
+                                true,
+                                |ui| {
+                                    self.paint_list(ui, theme, ctx, store, ui.available_width());
+                                },
+                            );
+                            crate::ui::chrome::split_pane_divider(ui, theme, body_h);
+                            crate::ui::chrome::show_split_manager_pane(
+                                ui,
+                                theme,
+                                detail_w,
+                                body_h,
+                                false,
+                                |ui| {
                                 // #347 / #215：无选中且未点新建时不摊半残编辑表单。
                                 if self.selected_id.is_some() || self.drafting_new {
                                     self.paint_editor(
@@ -128,14 +136,14 @@ impl SendSequenceDialog {
                                         theme,
                                         ctx,
                                         store,
-                                        detail_w,
+                                        ui.available_width(),
                                         session_connected,
                                         replaying_id,
                                         &mut action,
                                     );
                                 } else {
                                     ui.vertical(|ui| {
-                                        ui.set_width(detail_w.max(280.0));
+                                        ui.set_width(ui.available_width().max(200.0));
                                         ui.label(
                                             egui::RichText::new(crate::i18n::tr(
                                                 ctx,
@@ -148,7 +156,8 @@ impl SendSequenceDialog {
                                     });
                                 }
                             },
-                        );
+                            );
+                        });
                     });
                     if !self.error.is_empty() {
                         ui.add_space(theme.spacing_sm());

@@ -5454,11 +5454,11 @@ impl SftpPanel {
         });
         let title_y = rect.center().y - title_galley.size().y * 0.5;
         ui.painter().galley(
-            egui::pos2(rect.left() + 10.0, title_y),
+            egui::pos2(rect.left(), title_y),
             title_galley.clone(),
             theme.text_primary(),
         );
-        let mut path_left = rect.left() + 10.0 + title_galley.size().x + 12.0;
+        let mut path_left = rect.left() + title_galley.size().x + 12.0;
         if selected_n > 0 {
             let sel = format!(
                 "{} {selected_n}",
@@ -5624,7 +5624,21 @@ impl SftpPanel {
         let _ = pane_h;
         ui.spacing_mut().item_spacing.y = 0.0;
         crate::ui::chrome::fill_split_pane(ui, theme, true);
-        let pane_w = Self::clip_flux_pane(ui);
+        let _ = Self::clip_flux_pane(ui);
+        crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+            self.paint_flux_local_pane_body(ui, ctx, theme, handle, pane_h);
+        });
+    }
+
+    fn paint_flux_local_pane_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &Theme,
+        handle: &SshSessionHandle,
+        pane_h: f32,
+    ) {
+        let pane_w = ui.available_width().min(ui.max_rect().width()).clamp(48.0, 2000.0);
         let local_cwd = self.local_cwd.clone();
         let local_hint = crate::platform::home_dir_display_hint();
         let local_edit_id = egui::Id::unique("sftp_flux_local_path");
@@ -5825,7 +5839,21 @@ impl SftpPanel {
         let _ = pane_h;
         ui.spacing_mut().item_spacing.y = 0.0;
         crate::ui::chrome::fill_split_pane(ui, theme, false);
-        let pane_w = Self::clip_flux_pane(ui);
+        let _ = Self::clip_flux_pane(ui);
+        crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+            self.paint_flux_remote_pane_body(ui, ctx, theme, handle, pane_h);
+        });
+    }
+
+    fn paint_flux_remote_pane_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        theme: &Theme,
+        handle: &SshSessionHandle,
+        pane_h: f32,
+    ) {
+        let pane_w = ui.available_width().min(ui.max_rect().width()).clamp(48.0, 2000.0);
         let remote_cwd = self.cwd.clone();
         let remote_edit_id = egui::Id::unique("sftp_flux_remote_path");
         let mut jump_remote = Self::paint_flux_head_bar(

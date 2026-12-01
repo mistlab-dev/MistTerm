@@ -8,6 +8,8 @@
 
 mod dock_geometry;
 mod modal_dialog;
+mod split_pane_spacing;
 
 pub use dock_geometry::*;
 pub use modal_dialog::*;
+pub use split_pane_spacing::*;

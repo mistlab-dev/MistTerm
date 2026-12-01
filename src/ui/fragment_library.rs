@@ -342,21 +342,22 @@ impl FragmentLibraryState {
                 });
                 ui.separator();
 
-                // 主内容区占满窗口剩余高度；左列固定宽度，右列用 row_w 显式占满，避免出现窗体右侧大块空白。
+                // 主内容区占满窗口剩余高度。分栏行先抵消弹窗 16px 外边再在栏内统一 16px（#536）。
                 let body_h = ui.available_height().max(180.0);
                 let list_scroll_h = (body_h - 52.0).max(100.0);
-                let row_w = finite_content_width_inset(ui, 16.0, 680.0, 1150.0);
-                let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    ui.set_min_width(row_w);
-                    ui.set_min_height(body_h);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(left_col, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                        crate::ui::chrome::fill_split_pane(ui, theme, true);
-                        ui.set_width(left_col);
+                chrome::show_split_manager_row(ui, theme, |ui| {
+                    let row_w = ui.available_width();
+                    let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
+                    let right_w = (row_w - left_col - theme.size_split_pane_divider_w()).max(200.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        chrome::show_split_manager_pane(
+                            ui,
+                            theme,
+                            left_col,
+                            body_h,
+                            true,
+                            |ui| {
                         ui.set_min_height(body_h);
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "List", "列表")).strong());
                         ui.separator();
@@ -410,17 +411,15 @@ impl FragmentLibraryState {
                                 }
                             });
                         },
-                    );
-
-                    crate::ui::chrome::split_pane_divider(ui, theme, body_h);
-
-                    let right_w = (row_w - left_col - theme.size_split_pane_divider_w()).max(200.0);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(right_w, body_h),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                        crate::ui::chrome::fill_split_pane(ui, theme, false);
-                        ui.set_min_width(right_w);
+                        );
+                        chrome::split_pane_divider(ui, theme, body_h);
+                        chrome::show_split_manager_pane(
+                            ui,
+                            theme,
+                            right_w,
+                            body_h,
+                            false,
+                            |ui| {
                         ui.set_min_height(body_h);
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "Edit", "编辑")).strong());
                         if self.editing_id.is_none() {
@@ -449,7 +448,7 @@ impl FragmentLibraryState {
                             .max_height(scroll_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let edit_w = finite_content_width_inset(ui, 12.0, 360.0, 840.0);
+                                let edit_w = crate::ui::layout_util::finite_content_width(ui);
 
                                 crate::ui::chrome::form_field_label(
                                     ui,
@@ -885,6 +884,8 @@ impl FragmentLibraryState {
                                     );
                                 }
                             });
+                            },
+                        );
                     });
                 });
                 });

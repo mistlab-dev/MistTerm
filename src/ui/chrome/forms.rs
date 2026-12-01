@@ -422,6 +422,19 @@ pub fn hint_rich(theme: &Theme, text: &str, font_size: f32) -> RichText {
 }
 
 
+
+fn form_field_text_pad_x(ui: &Ui, theme: &Theme) -> f32 {
+    crate::ui::layout_util::form_field_text_pad_x(ui, theme.spacing_search_input_x())
+}
+
+fn form_field_text_align(ui: &Ui, fallback: egui::Align2) -> egui::Align2 {
+    if crate::ui::layout_util::split_pane_field_text_pad_active(ui) {
+        egui::Align2::LEFT_CENTER
+    } else {
+        fallback
+    }
+}
+
 /// 单行输入框（统一实心底框；`uses_underline_inputs` 仅保留开关，默认关闭）。
 pub fn form_singleline_field(
     ui: &mut Ui,
@@ -434,12 +447,20 @@ pub fn form_singleline_field(
 ) -> Response {
     let focused = ui.memory(|m| m.has_focus(id));
     let underline = theme.uses_underline_inputs();
+    let pad_x = form_field_text_pad_x(ui, theme);
     let inner_w = if underline {
         desired_width.max(48.0)
     } else {
-        (desired_width - theme.spacing_search_input_x() * 2.0 - 4.0).max(48.0)
+        (desired_width - pad_x * 2.0 - 4.0).max(48.0)
     };
-    let shown = theme.frame_form_text_input(focused).show(ui, |ui| {
+    let mut frame = theme.frame_form_text_input(focused);
+    if !underline {
+        frame = frame.inner_margin(egui::Margin::symmetric(
+            pad_x as i8,
+            theme.spacing_search_input_y() as i8,
+        ));
+    }
+    let shown = frame.show(ui, |ui| {
         with_underline_field_visuals(ui, theme, |ui| {
             let prev_override = ui.style_mut().visuals.override_text_color;
             ui.style_mut().visuals.override_text_color = Some(theme.color_form_hint());
@@ -514,7 +535,8 @@ pub fn form_singleline_field_boxed_with_align(
         stroke,
         egui::StrokeKind::Inside,
     );
-    let pad_x = theme.spacing_search_input_x();
+    let pad_x = form_field_text_pad_x(ui, theme);
+    let text_align = form_field_text_align(ui, text_align);
     let inner = egui::Rect::from_min_max(
         egui::pos2(rect.left() + pad_x, rect.top()),
         egui::pos2(rect.right() - pad_x, rect.bottom()),
@@ -583,7 +605,8 @@ pub fn form_multiline_field_with_hint(
     let focused = ui.memory(|m| m.has_focus(id));
     let rows = rows.max(1).min(8);
     let pad_y = 4.0;
-    let inner_w = (desired_width - theme.spacing_search_input_x() * 2.0 - 4.0).max(48.0);
+    let pad_x = form_field_text_pad_x(ui, theme);
+    let inner_w = (desired_width - pad_x * 2.0 - 4.0).max(48.0);
     egui::Frame::NONE
         .fill(theme.color_form_input_fill())
         .stroke(if focused {
@@ -592,7 +615,7 @@ pub fn form_multiline_field_with_hint(
             egui::Stroke::new(1.0, theme.color_form_input_stroke())
         })
         .corner_radius(theme.radius_search_input())
-        .inner_margin(egui::Margin::symmetric(theme.spacing_search_input_x() as i8, pad_y as i8))
+        .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8))
         .show(ui, |ui| {
             let mut edit = egui::TextEdit::multiline(text)
                 .id(id)
