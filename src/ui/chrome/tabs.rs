@@ -1073,4 +1073,241 @@ mod tests {
             "新旧位置差太小，测试失去意义"
         );
     }
+
+    /// egui 0.37：字体要到第一次 `run`/`run_pass` 之后才可用。
+    /// 绘制图标会产生 TexturesDelta，drop 前要 `clear()`，否则 debug assert 会炸。
+    fn run_pass_and_drop_textures(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        f: impl FnMut(&egui::Context),
+    ) {
+        let mut output = ctx.run_pass(input, f);
+        output.textures_delta.clear();
+    }
+
+    fn ctx_with_fonts() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        run_pass_and_drop_textures(&ctx, egui::RawInput::default(), |_| {});
+        ctx
+    }
+
+    /// #523：所有级别的右下角 Toast 都必须保留可见关闭按钮。
+    /// main 旧逻辑只在 Error/Warn 或有动作按钮时置 show_dismiss，
+    /// Success / Info 纯文本提示只能等自动消失，此处锁定「永远有 ×」的语义：
+    /// 逐级别经 `MistTermApp::status_toast_wants_dismiss` 走真实绘制路径。
+    #[test]
+    fn status_toast_close_target_is_reserved_for_every_kind() {
+        use crate::ui::app::{ActiveToast, MistTermApp, ToastKind};
+        let theme = Theme::dark();
+        let kinds = [
+            ToastKind::Success,
+            ToastKind::Info,
+            ToastKind::Warn,
+            ToastKind::Error,
+        ];
+        let ctx = ctx_with_fonts();
+        for kind in kinds {
+            let toast = ActiveToast {
+                kind,
+                title: String::new(),
+                text: "body".to_string(),
+                until: None,
+                action: None,
+                action_label: None,
+                secondary_action: None,
+                secondary_action_label: None,
+            };
+            let show_dismiss = MistTermApp::status_toast_wants_dismiss(&toast);
+            assert!(
+                show_dismiss,
+                "{kind:?}: 无动作 Toast 也必须有可见关闭按钮（main 旧逻辑会返回 false）"
+            );
+            let size = measure_status_toast_size(
+                &ctx,
+                &theme,
+                "title",
+                "body",
+                None,
+                None,
+                show_dismiss,
+            );
+            assert!(
+                size.x + 0.01 >= theme.toast_min_width(),
+                "{kind:?}: dismiss-only Toast 宽度不得小于最小值，得到 {}",
+                size.x
+            );
+            // 短文案会被 toast_min_width(240) 夹住；用足够宽的标题验证
+            // measure 在 max() 之前为 × 预留了 22px，避免命中框被裁掉。
+            let wide = "W".repeat(48);
+            let with = measure_status_toast_size(
+                &ctx,
+                &theme,
+                &wide,
+                "body",
+                None,
+                None,
+                true,
+            );
+            let without = measure_status_toast_size(
+                &ctx,
+                &theme,
+                &wide,
+                "body",
+                None,
+                None,
+                false,
+            );
+            assert!(
+                (with.x - without.x - 22.0).abs() < 0.5,
+                "{kind:?}: 超过最小宽度时，show_dismiss 必须正好多出 22px 命中区（with {with:?} vs without {without:?}）"
+            );
+        }
+    }
+
+    /// #523：measure 与 paint 的尺寸公式必须一致（同一组输入算出同一外框），
+    /// 否则 × 的命中框会被 Area 裁掉，按钮画得出来却点不到。
+    /// paint 路径通过 `allocate_exact_size` 实际排版，再把排版结果与 measure 对比。
+    #[test]
+    fn status_toast_measure_and_paint_size_formulas_stay_in_sync() {
+        use std::cell::RefCell;
+        let theme = Theme::dark();
+        let action_label = Some("Reconnect");
+        let secondary_label = Some("Details");
+        let measure_ctx = ctx_with_fonts();
+        for show_dismiss in [true, false] {
+            let measured = measure_status_toast_size(
+                &measure_ctx,
+                &theme,
+                "title",
+                "body",
+                action_label,
+                secondary_label,
+                show_dismiss,
+            );
+            let painted = egui::Context::default();
+            let laid_out: RefCell<Option<egui::Vec2>> = RefCell::new(None);
+            // `run_pass` 的闭包必须返回 ()，排版结果经由 RefCell 带出。
+            // paint 用独立 Context，同样要先装字体。
+            painted.set_fonts(egui::FontDefinitions::default());
+            run_pass_and_drop_textures(&painted, egui::RawInput::default(), |ctx| {
+                ctx.root_ui(|root| {
+                    egui::CentralPanel::default().show(root, |ui| {
+                        // 与 show_status_toast 相同：Area 先按 measure 定外框，paint 内部
+                        // 再 allocate 一次；两者应得到同一尺寸。
+                        let (_, allocated) =
+                            ui.allocate_exact_size(measured, egui::Sense::click());
+                        let mut inner =
+                            ui.new_child(egui::UiBuilder::new().max_rect(allocated.rect));
+                        let _ = paint_status_toast(
+                            &mut inner,
+                            &theme,
+                            "title",
+                            "body",
+                            crate::ui::app::ToastKind::Info,
+                            action_label,
+                            secondary_label,
+                            show_dismiss,
+                        );
+                        *laid_out.borrow_mut() = Some(allocated.rect.size());
+                    });
+                });
+            });
+            let laid_out = laid_out
+                .into_inner()
+                .expect("paint pass 必须实际执行并记录排版尺寸");
+            assert!(
+                (laid_out.x - measured.x).abs() < 0.5 && (laid_out.y - measured.y).abs() < 0.5,
+                "measure 与 paint 的外框公式不一致（measure {measured:?} vs paint {laid_out:?}），× 命中框会被裁剪"
+            );
+        }
+    }
+
+    /// #523：点击 dismiss-only Toast 右上角 × 必须立刻返回 dismiss。
+    /// 先在第一帧记下关闭按钮的命中框（与 paint_status_toast 公式一致），
+    /// 再在第二帧把指针点进去，确认 StatusToastActions.dismiss == true。
+    #[test]
+    fn status_toast_close_button_click_dismisses() {
+        use std::cell::RefCell;
+        let theme = Theme::dark();
+        let ctx = ctx_with_fonts();
+        let measured = measure_status_toast_size(
+            &ctx,
+            &theme,
+            "Notice",
+            "body",
+            None,
+            None,
+            true,
+        );
+        let toast_origin = RefCell::new(None::<egui::Pos2>);
+        run_pass_and_drop_textures(&ctx, egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(measured, egui::Sense::click());
+                    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let _ = paint_status_toast(
+                        &mut inner,
+                        &theme,
+                        "Notice",
+                        "body",
+                        crate::ui::app::ToastKind::Info,
+                        None,
+                        None,
+                        true,
+                    );
+                    *toast_origin.borrow_mut() = Some(rect.min);
+                });
+            });
+        });
+        let origin = toast_origin
+            .into_inner()
+            .expect("first pass must allocate the toast");
+        // paint_status_toast: close_rect = (rect.max.x - pad.x - 18, rect.min.y + pad.y - 2)
+        // with pad = (14, 10) and size == measured.
+        let close_center = egui::pos2(
+            origin.x + measured.x - 14.0 - 9.0,
+            origin.y + 10.0 - 2.0 + 9.0,
+        );
+        let dismissed = RefCell::new(false);
+        let mut input = egui::RawInput::default();
+        input.events = vec![
+            egui::Event::PointerMoved(close_center),
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos: close_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        run_pass_and_drop_textures(&ctx, input, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(measured, egui::Sense::click());
+                    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    let actions = paint_status_toast(
+                        &mut inner,
+                        &theme,
+                        "Notice",
+                        "body",
+                        crate::ui::app::ToastKind::Success,
+                        None,
+                        None,
+                        true,
+                    );
+                    *dismissed.borrow_mut() = actions.dismiss;
+                });
+            });
+        });
+        assert!(
+            dismissed.into_inner(),
+            "点击关闭按钮后 Toast 必须立即 dismiss（命中点 {close_center:?}，外框 origin {origin:?} size {measured:?}）"
+        );
+    }
 }

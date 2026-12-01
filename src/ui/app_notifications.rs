@@ -35,18 +35,18 @@ pub(crate) enum ToastAction {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ActiveToast {
-    kind: ToastKind,
+pub(crate) struct ActiveToast {
+    pub(crate) kind: ToastKind,
     /// 标题行(级别语义，如「命令被禁止」)。
-    title: String,
+    pub(crate) title: String,
     /// 正文行(命令预览、详情等)。
-    text: String,
+    pub(crate) text: String,
     /// `None` = 需用户确认，不自动消失。
-    until: Option<Instant>,
-    action: Option<ToastAction>,
-    action_label: Option<String>,
-    secondary_action: Option<ToastAction>,
-    secondary_action_label: Option<String>,
+    pub(crate) until: Option<Instant>,
+    pub(crate) action: Option<ToastAction>,
+    pub(crate) action_label: Option<String>,
+    pub(crate) secondary_action: Option<ToastAction>,
+    pub(crate) secondary_action_label: Option<String>,
 }
 
 #[inline]
@@ -120,6 +120,13 @@ impl MistTermApp {
             ToastKind::Warn => 7,
             ToastKind::Success | ToastKind::Info => 5,
         }
+    }
+
+    /// #523：右下角 in-app Toast 一律显示关闭按钮——Success / Info 纯文本提示
+    /// 也不得只靠自动消失；动作 Toast 的主/次按钮行为不受影响。
+    /// 独立成函数便于单测锁定语义。
+    pub(crate) fn status_toast_wants_dismiss(_toast: &ActiveToast) -> bool {
+        true
     }
 
     /// 统一通知入口：所有用户可见提示走 Toast(并同步 `status_message` 供诊断快照)。
@@ -403,9 +410,9 @@ impl MistTermApp {
         } else {
             toast.title.clone()
         };
-        let show_dismiss = toast.action.is_some()
-            || toast.secondary_action.is_some()
-            || matches!(toast.kind, ToastKind::Error | ToastKind::Warn);
+        // #523：所有右下角 in-app Toast（含 Success / Info 无动作提示）都必须有可见关闭按钮，
+        // 用户不必等自动消失；动作 Toast 的主/次按钮行为保持不变。
+        let show_dismiss = Self::status_toast_wants_dismiss(&toast);
         let mut primary = false;
         let mut secondary = false;
         let mut dismiss = false;
@@ -598,6 +605,55 @@ pub(crate) fn module_notify_toast(severity: crate::capability::Severity) -> Modu
             title_en: "Output notice",
             title_zh: "输出提示",
         },
+    }
+}
+
+#[cfg(test)]
+mod toast_close_button_tests {
+    // #523：右下角 in-app Toast 一律要有可见关闭按钮。
+    // main 旧逻辑只在 Error/Warn 或有动作按钮时置 show_dismiss，
+    // Success / Info 纯文本提示只能等自动消失。
+    use super::{ActiveToast, MistTermApp, ToastAction, ToastKind};
+    use std::time::{Duration, Instant};
+
+    fn toast(kind: ToastKind, action: Option<ToastAction>) -> ActiveToast {
+        ActiveToast {
+            kind,
+            title: String::new(),
+            text: "body".to_string(),
+            until: Some(Instant::now() + Duration::from_secs(5)),
+            action,
+            action_label: action.map(|_| "OK".to_string()),
+            secondary_action: None,
+            secondary_action_label: None,
+        }
+    }
+
+    #[test]
+    fn every_kind_including_success_and_info_requests_close_button() {
+        for kind in [
+            ToastKind::Success,
+            ToastKind::Info,
+            ToastKind::Warn,
+            ToastKind::Error,
+        ] {
+            assert!(
+                MistTermApp::status_toast_wants_dismiss(&toast(kind, None)),
+                "{kind:?}: 无动作 Toast 也必须有可见关闭按钮"
+            );
+        }
+    }
+
+    #[test]
+    fn action_toasts_keep_close_button_next_to_actions() {
+        assert!(MistTermApp::status_toast_wants_dismiss(&toast(
+            ToastKind::Error,
+            Some(ToastAction::OpenSshImport)
+        )));
+        assert!(MistTermApp::status_toast_wants_dismiss(&toast(
+            ToastKind::Info,
+            Some(ToastAction::OpenMonitor)
+        )));
     }
 }
 
