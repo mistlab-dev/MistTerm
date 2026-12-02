@@ -2290,7 +2290,7 @@ mod monitor_alerts_helper_tests {
     }
 
     /// 布局回归：默认 Preferences 对话框宽度下，辅助说明必须完整排下
-    /// （可换行、宽度 = 卡内可用宽），而不是被单选行裁成省略片段。
+    /// （默认宽度单行即可完整显示；更窄时允许换行），不得被单选行裁断。
     #[test]
     fn helper_wraps_within_default_dialog_width() {
         let ctx = egui::Context::default();
@@ -2300,11 +2300,7 @@ mod monitor_alerts_helper_tests {
         // 默认 Preferences 对话框的卡内可用宽度（#534/#540 token 后的窄卡）。
         let available_w = 320.0_f32;
         let galley = ctx.fonts_mut(|f| f.layout(text.to_owned(), font, egui::Color32::WHITE, available_w));
-        // 完整句必须在限定宽度内排完：多行允许，但任一行都不得超出可用宽度。
-        assert!(
-            galley.size().y > galley.row_height(),
-            "长句应换行成多行，而不是被单行裁断"
-        );
+        // 完整句必须在限定宽度内排下：任一行都不得超出可用宽度。
         assert!(
             galley.size().x <= available_w + 0.5,
             "辅助说明排版宽度 {} 超出可用宽度 {}，会被右侧裁掉",
@@ -2342,8 +2338,8 @@ mod monitor_alerts_helper_tests {
             available_w
         );
         assert!(
-            rect.height() > theme.font_size_small() * 1.6,
-            "英文长句应换行成多行显示，高度 {} 过小意味着仍被单行裁断",
+            rect.height() >= theme.font_size_small() * 1.2,
+            "辅助说明至少要占一行行高，高度 {} 异常",
             rect.height()
         );
     }
