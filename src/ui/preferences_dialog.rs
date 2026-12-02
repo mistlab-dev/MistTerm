@@ -2293,25 +2293,31 @@ mod monitor_alerts_helper_tests {
     /// （默认宽度单行即可完整显示；更窄时允许换行），不得被单选行裁断。
     #[test]
     fn helper_wraps_within_default_dialog_width() {
-        let ctx = egui::Context::default();
         let theme = crate::ui::theme::Theme::dark();
-        let text = crate::i18n::tr(&ctx, EN_HELPER, ZH_HELPER);
-        let font = egui::FontId::proportional(theme.font_size_small());
+        let text = EN_HELPER;
         // 默认 Preferences 对话框的卡内可用宽度（#534/#540 token 后的窄卡）。
         let available_w = 320.0_f32;
-        let galley = ctx.fonts_mut(|f| f.layout(text.to_owned(), font, egui::Color32::WHITE, available_w));
-        // 完整句必须在限定宽度内排下：任一行都不得超出可用宽度。
-        assert!(
-            galley.size().x <= available_w + 0.5,
-            "辅助说明排版宽度 {} 超出可用宽度 {}，会被右侧裁掉",
-            galley.size().x,
-            available_w
-        );
-        // 修复路径：form_indented_helper 用 top_down_justified(LEFT) 占满可用宽，
-        // 保证 Label 可换行；这里锁定该布局语义（函数存在且可调用）。
+        // 字体要在首次 run() 之后才可用，galley 测量与排版一起放进 run_pass。
         let painted = egui::Context::default();
         let recorded: std::cell::RefCell<Option<egui::Rect>> = std::cell::RefCell::new(None);
-        painted.run_pass(egui::RawInput::default(), |pctx| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(available_w, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = painted.run_pass(raw, |pctx| {
+            let font = egui::FontId::proportional(theme.font_size_small());
+            let galley = pctx.fonts_mut(|f| {
+                f.layout(text.to_owned(), font, egui::Color32::WHITE, available_w)
+            });
+            assert!(
+                galley.size().x <= available_w + 0.5,
+                "辅助说明排版宽度 {} 超出可用宽度 {}，会被右侧裁掉",
+                galley.size().x,
+                available_w
+            );
             pctx.root_ui(|root| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -2328,6 +2334,14 @@ mod monitor_alerts_helper_tests {
                     });
             });
         });
+        // 首次 run_pass 会注册字体纹理 delta，drop 时要求先消费；
+        // 显式 free 掉 delta 里的纹理，避免测试 teardown panic。
+        for (id, _) in out.textures_delta.set.drain() {
+            painted.tex_manager().write().free(id);
+        }
+        for id in out.textures_delta.free.drain() {
+            painted.tex_manager().write().free(id);
+        }
         let rect = recorded
             .into_inner()
             .expect("paint pass 必须实际执行");
