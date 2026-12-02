@@ -106,30 +106,16 @@ impl SendSequenceDialog {
                         let content_w = ui.available_width();
                         ui.set_min_width(content_w);
                         let list_w = content_w * 0.34;
-                        let detail_w = (content_w
-                            - list_w
-                            - theme.size_split_pane_divider_w())
-                            .max(200.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            crate::ui::chrome::show_split_manager_pane(
-                                ui,
-                                theme,
-                                list_w,
-                                body_h,
-                                true,
-                                |ui| {
-                                    self.paint_list(ui, theme, ctx, store, ui.available_width());
-                                },
-                            );
-                            crate::ui::chrome::split_pane_divider(ui, theme, body_h);
-                            crate::ui::chrome::show_split_manager_pane(
-                                ui,
-                                theme,
-                                detail_w,
-                                body_h,
-                                false,
-                                |ui| {
+                        let cols = crate::ui::chrome::SplitManagerColumns::begin(
+                            ui,
+                            theme,
+                            list_w,
+                            body_h,
+                        );
+                        cols.show_left(ui, |ui| {
+                            self.paint_list(ui, theme, ctx, store, ui.available_width());
+                        });
+                        cols.show_right(ui, |ui| {
                                 // #347 / #215：无选中且未点新建时不摊半残编辑表单。
                                 if self.selected_id.is_some() || self.drafting_new {
                                     self.paint_editor(
@@ -156,8 +142,6 @@ impl SendSequenceDialog {
                                         );
                                     });
                                 }
-                            },
-                            );
                         });
                     });
                     if !self.error.is_empty() {

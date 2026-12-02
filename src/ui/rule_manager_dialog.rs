@@ -361,27 +361,9 @@ impl RuleManagerDialog {
             let content_w = ui.available_width();
             ui.set_min_width(content_w);
             let list_w = content_w * 0.32;
-            let detail_w = (content_w - list_w - theme.size_split_pane_divider_w()).max(200.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                crate::ui::chrome::show_split_manager_pane(
-                    ui,
-                    theme,
-                    list_w,
-                    body_h,
-                    true,
-                    |ui| self.paint_list(ui, theme, ctx, store, ui.available_width()),
-                );
-                crate::ui::chrome::split_pane_divider(ui, theme, body_h);
-                crate::ui::chrome::show_split_manager_pane(
-                    ui,
-                    theme,
-                    detail_w,
-                    body_h,
-                    false,
-                    |ui| self.paint_editor(ui, theme, ctx, store, ui.available_width()),
-                );
-            });
+            let cols = crate::ui::chrome::SplitManagerColumns::begin(ui, theme, list_w, body_h);
+            cols.show_left(ui, |ui| self.paint_list(ui, theme, ctx, store, ui.available_width()));
+            cols.show_right(ui, |ui| self.paint_editor(ui, theme, ctx, store, ui.available_width()));
         });
         if !self.error.is_empty() {
             ui.add_space(theme.spacing_sm());
@@ -1227,44 +1209,33 @@ impl RuleManagerDialog {
                 ui,
                 crate::ui::layout_util::split_pane_card_bleed_inset(),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let row_w = crate::ui::layout_util::finite_content_width(ui);
-                        let list_w = row_w * 0.34;
-                        let detail_w = (row_w - list_w - theme.size_split_pane_divider_w()).max(200.0);
-                        let cmd_h = ui.available_height().max(160.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(list_w, cmd_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
-                                    self.paint_cmd_list(
-                                        ui,
-                                        theme,
-                                        ctx,
-                                        personal,
-                                        engine,
-                                        ui.available_width(),
-                                    );
-                                });
-                            },
+                    let row_w = crate::ui::layout_util::finite_content_width(ui);
+                    let list_w = row_w * 0.34;
+                    let cmd_h = ui.available_height().max(160.0);
+                    let cols = crate::ui::chrome::SplitManagerColumns::begin_unfilled(
+                        ui,
+                        theme,
+                        list_w,
+                        cmd_h,
+                    );
+                    cols.show_left(ui, |ui| {
+                        self.paint_cmd_list(
+                            ui,
+                            theme,
+                            ctx,
+                            personal,
+                            engine,
+                            ui.available_width(),
                         );
-                        crate::ui::chrome::split_pane_divider(ui, theme, cmd_h);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(detail_w, cmd_h),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                crate::ui::layout_util::show_split_pane_content(ui, |ui| {
-                                    self.paint_cmd_editor(
-                                        ui,
-                                        theme,
-                                        ctx,
-                                        personal,
-                                        engine,
-                                        ui.available_width(),
-                                    );
-                                });
-                            },
+                    });
+                    cols.show_right(ui, |ui| {
+                        self.paint_cmd_editor(
+                            ui,
+                            theme,
+                            ctx,
+                            personal,
+                            engine,
+                            ui.available_width(),
                         );
                     });
                 },
@@ -2100,27 +2071,9 @@ impl RuleManagerDialog {
             let content_w = ui.available_width();
             ui.set_min_width(content_w);
             let list_w = content_w * 0.38;
-            let detail_w = (content_w - list_w - theme.size_split_pane_divider_w()).max(200.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                crate::ui::chrome::show_split_manager_pane(
-                    ui,
-                    theme,
-                    list_w,
-                    body_h,
-                    true,
-                    |ui| self.paint_link_list(ui, theme, ctx, store, ui.available_width()),
-                );
-                crate::ui::chrome::split_pane_divider(ui, theme, body_h);
-                crate::ui::chrome::show_split_manager_pane(
-                    ui,
-                    theme,
-                    detail_w,
-                    body_h,
-                    false,
-                    |ui| self.paint_link_editor(ui, theme, ctx, store, ui.available_width()),
-                );
-            });
+            let cols = crate::ui::chrome::SplitManagerColumns::begin(ui, theme, list_w, body_h);
+            cols.show_left(ui, |ui| self.paint_link_list(ui, theme, ctx, store, ui.available_width()));
+            cols.show_right(ui, |ui| self.paint_link_editor(ui, theme, ctx, store, ui.available_width()));
         });
         if !self.error.is_empty() {
             ui.add_space(theme.spacing_sm());

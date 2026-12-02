@@ -763,25 +763,17 @@ impl FragmentLibraryState {
                         manager.sort(*sort_by);
                     }
                 });
-                ui.separator();
 
                 // 主内容区占满窗口剩余高度。分栏行先抵消弹窗左右和下边 16px，再在栏内统一 16px（#536 / #540）。
-                chrome::show_split_manager_row_flush_bottom(ui, theme, |ui| {
+                // #544：左列表、分隔线、右编辑区对齐到同一条顶边和同一条底边，顶边贴着工具栏底边。
+                // 不要在工具栏和分栏之间再加 separator / item_spacing：右栏底色等于面板底色，
+                // 空隙会让「编辑」看起来从工具栏底下开始，左列表和中缝却矮一截。
+                chrome::show_split_manager_row_flush_top_and_bottom(ui, theme, |ui| {
                     let body_h = ui.available_height().max(180.0);
-                    let list_scroll_h = (body_h - 52.0).max(100.0);
                     let row_w = ui.available_width();
                     let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
-                    let right_w = (row_w - left_col - theme.size_split_pane_divider_w()).max(200.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        chrome::show_split_manager_pane(
-                            ui,
-                            theme,
-                            left_col,
-                            body_h,
-                            true,
-                            |ui| {
-                        ui.set_min_height(body_h);
+                    let cols = chrome::SplitManagerColumns::begin(ui, theme, left_col, body_h);
+                    cols.show_left(ui, |ui| {
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "List", "列表")).strong());
                         ui.separator();
 
@@ -791,9 +783,11 @@ impl FragmentLibraryState {
                             manager.search(&self.search_query)
                         };
 
+                        let list_scroll_h = ui.available_height().max(100.0);
                         egui::ScrollArea::vertical()
                             .id_salt("mistterm_fragment_lib_list_scroll")
                             .max_height(list_scroll_h)
+                            .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if results.is_empty() {
                                     let empty = if self.search_query.trim().is_empty() {
@@ -838,17 +832,8 @@ impl FragmentLibraryState {
                                     }
                                 }
                             });
-                        },
-                        );
-                        chrome::split_pane_divider(ui, theme, body_h);
-                        chrome::show_split_manager_pane(
-                            ui,
-                            theme,
-                            right_w,
-                            body_h,
-                            false,
-                            |ui| {
-                        ui.set_min_height(body_h);
+                    });
+                    cols.show_right(ui, |ui| {
                         ui.label(egui::RichText::new(i18n::tr(ui.ctx(), "Edit", "编辑")).strong());
                         if self.editing_id.is_none() {
                             egui::Frame::NONE
@@ -1242,8 +1227,6 @@ impl FragmentLibraryState {
                                     );
                                 }
                             });
-                            },
-                        );
                     });
                 });
                 });
