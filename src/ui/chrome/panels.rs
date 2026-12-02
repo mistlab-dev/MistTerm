@@ -170,7 +170,80 @@ fn show_split_manager_row_ex<R>(
     )
 }
 
-/// 分栏的一列：铺底 + 16px 内容内边（#536）。左右两列须依次调用，避免同时捕获 `&mut self`。
+/// 已按同一条顶边和同一条底边分配好的左右分栏（#544）。
+///
+/// 先 [`Self::begin`] 铺底并占位，再依次 [`Self::show_left`] / [`Self::show_right`]，
+/// 这样两栏闭包不会同时捕获 `&mut self`。
+///
+/// 不要用 `ui.horizontal()` 再拼 [`show_split_manager_pane`] + [`split_pane_divider`]：
+/// `horizontal` 默认交叉轴居中，且 `allocate_ui_with_layout` 会按内容收窄，
+/// 三块高度不一致时就会出现列表、分隔线、编辑区上下错位。
+pub struct SplitManagerColumns {
+    pub left: egui::Rect,
+    pub div: egui::Rect,
+    pub right: egui::Rect,
+}
+
+impl SplitManagerColumns {
+    /// 铺上左右栏底色和中缝，并按 `body_h` 精确占位。
+    pub fn begin(ui: &mut Ui, theme: &Theme, left_w: f32, body_h: f32) -> Self {
+        Self::begin_ex(ui, theme, left_w, body_h, true)
+    }
+
+    /// 与 [`Self::begin`] 同样对齐顶底，但不铺分栏底色。
+    /// 卡片内再嵌分栏时用，避免多一层对比色。
+    pub fn begin_unfilled(ui: &mut Ui, theme: &Theme, left_w: f32, body_h: f32) -> Self {
+        Self::begin_ex(ui, theme, left_w, body_h, false)
+    }
+
+    fn begin_ex(ui: &mut Ui, theme: &Theme, left_w: f32, body_h: f32, paint_fills: bool) -> Self {
+        let avail_w = ui.available_width().max(1.0);
+        let div_w = theme.size_split_pane_divider_w().max(1.0);
+        let body_h = body_h.max(1.0);
+        let max_left = (avail_w - div_w).max(1.0);
+        let left_w = left_w.clamp(1.0, max_left);
+        let origin = ui.cursor().min;
+        let left = egui::Rect::from_min_size(origin, egui::vec2(left_w, body_h));
+        let div =
+            egui::Rect::from_min_size(egui::pos2(left.max.x, origin.y), egui::vec2(div_w, body_h));
+        let right = egui::Rect::from_min_max(
+            egui::pos2(div.max.x, origin.y),
+            egui::pos2((origin.x + avail_w).max(div.max.x + 1.0), origin.y + body_h),
+        );
+        if paint_fills {
+            ui.painter()
+                .rect_filled(left, 0.0, theme.color_split_nav_fill());
+            ui.painter()
+                .rect_filled(right, 0.0, theme.color_split_detail_fill());
+        }
+        ui.painter()
+            .rect_filled(div, 0.0, theme.color_split_pane_divider());
+        ui.allocate_rect(
+            egui::Rect::from_min_max(left.min, right.max),
+            Sense::hover(),
+        );
+        Self { left, div, right }
+    }
+
+    pub fn show_left(&self, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+        show_split_column_content(ui, self.left, add_contents);
+    }
+
+    pub fn show_right(&self, ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+        show_split_column_content(ui, self.right, add_contents);
+    }
+}
+
+fn show_split_column_content(ui: &mut Ui, rect: egui::Rect, add_contents: impl FnOnce(&mut Ui)) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.set_min_size(rect.size());
+        crate::ui::layout_util::show_split_pane_content(ui, add_contents);
+    });
+}
+
+/// 分栏的一列：铺底 + 16px 内容内边（#536）。
+/// 单独一列时按给定宽高精确占位，不再按内容收窄。整行左右分栏请用 [`SplitManagerColumns`]。
 pub fn show_split_manager_pane(
     ui: &mut Ui,
     theme: &Theme,
@@ -179,14 +252,23 @@ pub fn show_split_manager_pane(
     is_nav: bool,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, body_h),
-        egui::Layout::top_down(egui::Align::Min),
-        |ui| {
-            fill_split_pane(ui, theme, is_nav);
-            crate::ui::layout_util::show_split_pane_content(ui, add_contents);
+    let rect =
+        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width.max(1.0), body_h.max(1.0)));
+    ui.painter().rect_filled(
+        rect,
+        0.0,
+        if is_nav {
+            theme.color_split_nav_fill()
+        } else {
+            theme.color_split_detail_fill()
         },
     );
+    ui.allocate_rect(rect, Sense::hover());
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.set_min_size(rect.size());
+        crate::ui::layout_util::show_split_pane_content(ui, add_contents);
+    });
 }
 
 
@@ -1411,5 +1493,214 @@ mod tests {
                 allotted.min.x
             );
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct AlignedSplitRects {
+        body_h: f32,
+        left: egui::Rect,
+        div: egui::Rect,
+        right: egui::Rect,
+        left_label: egui::Rect,
+        right_label: egui::Rect,
+    }
+
+    fn measure_aligned_split_row(
+        short_left: bool,
+        bump_inner_min_height: bool,
+    ) -> AlignedSplitRects {
+        let ctx = ctx_with_ui_fonts();
+        let theme = crate::ui::theme::Theme::dark();
+        let mut measured = None;
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let frame =
+                        egui::Rect::from_min_size(ui.cursor().min, egui::vec2(720.0, 480.0));
+                    ui.allocate_rect(frame, egui::Sense::hover());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(frame), |ui| {
+                        ui.set_clip_rect(frame);
+                        ui.set_min_size(frame.size());
+                        crate::ui::chrome::modal_content_frame(&theme).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("toolbar");
+                            });
+                            ui.separator();
+                            crate::ui::chrome::show_split_manager_row_flush_bottom(
+                                ui,
+                                &theme,
+                                |ui| {
+                                    let body_h = ui.available_height().max(180.0);
+                                    let left_col = 240.0;
+                                    let mut left_label = egui::Rect::NOTHING;
+                                    let mut right_label = egui::Rect::NOTHING;
+                                    let cols = super::SplitManagerColumns::begin(
+                                        ui, &theme, left_col, body_h,
+                                    );
+                                    cols.show_left(ui, |ui| {
+                                        if bump_inner_min_height {
+                                            ui.set_min_height(body_h);
+                                        }
+                                        left_label =
+                                            ui.label(egui::RichText::new("列表").strong()).rect;
+                                        ui.separator();
+                                        let list_scroll_h = ui.available_height().max(80.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("align_list")
+                                            .max_height(list_scroll_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let n = if short_left { 2 } else { 40 };
+                                                for i in 0..n {
+                                                    ui.label(format!("item {i}"));
+                                                }
+                                            });
+                                    });
+                                    cols.show_right(ui, |ui| {
+                                        if bump_inner_min_height {
+                                            ui.set_min_height(body_h);
+                                        }
+                                        right_label =
+                                            ui.label(egui::RichText::new("编辑").strong()).rect;
+                                        let scroll_h = ui.available_height().max(80.0);
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("align_edit")
+                                            .max_height(scroll_h)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                for i in 0..20 {
+                                                    ui.label(format!("field {i}"));
+                                                }
+                                            });
+                                    });
+                                    measured = Some(AlignedSplitRects {
+                                        body_h,
+                                        left: cols.left,
+                                        div: cols.div,
+                                        right: cols.right,
+                                        left_label,
+                                        right_label,
+                                    });
+                                },
+                            );
+                        });
+                    });
+                });
+            });
+        });
+        measured.expect("aligned split row was not measured")
+    }
+
+    fn assert_split_edges_line_up(r: &AlignedSplitRects, label: &str) {
+        const EPS: f32 = 0.51;
+        assert!(
+            (r.left.min.y - r.div.min.y).abs() < EPS && (r.div.min.y - r.right.min.y).abs() < EPS,
+            "{label}: tops must line up left={:?} div={:?} right={:?}",
+            r.left.min.y,
+            r.div.min.y,
+            r.right.min.y
+        );
+        assert!(
+            (r.left.max.y - r.div.max.y).abs() < EPS && (r.div.max.y - r.right.max.y).abs() < EPS,
+            "{label}: bottoms must line up left={:?} div={:?} right={:?}",
+            r.left.max.y,
+            r.div.max.y,
+            r.right.max.y
+        );
+        assert!(
+            (r.left.height() - r.body_h).abs() < EPS,
+            "{label}: left height {} should equal body_h {}",
+            r.left.height(),
+            r.body_h
+        );
+        assert!(
+            (r.div.min.x - r.left.max.x).abs() < EPS,
+            "{label}: divider should sit against the left pane"
+        );
+        assert!(
+            (r.right.min.x - r.div.max.x).abs() < EPS,
+            "{label}: right pane should sit against the divider"
+        );
+        // #536/#540: titles stay 16px from the pane content edges; this ticket
+        // only lines up the chrome, it must not restack the inset.
+        let inset = crate::ui::layout_util::CONTENT_INSET;
+        assert!(
+            (r.left_label.min.x - r.left.min.x - inset).abs() < 1.0,
+            "{label}: left title should keep 16px inset, got left_label.x={} pane.x={}",
+            r.left_label.min.x,
+            r.left.min.x
+        );
+        assert!(
+            (r.left_label.min.y - r.left.min.y - inset).abs() < 1.0,
+            "{label}: left title should keep 16px top inset, got label.y={} pane.y={}",
+            r.left_label.min.y,
+            r.left.min.y
+        );
+        assert!(
+            (r.right_label.min.x - r.right.min.x - inset).abs() < 1.0,
+            "{label}: right title should keep 16px inset, got right_label.x={} pane.x={}",
+            r.right_label.min.x,
+            r.right.min.x
+        );
+        assert!(
+            (r.right_label.min.y - r.right.min.y - inset).abs() < 1.0,
+            "{label}: right title should keep 16px top inset, got label.y={} pane.y={}",
+            r.right_label.min.y,
+            r.right.min.y
+        );
+        assert_eq!(crate::ui::layout_util::SPLIT_PANE_CONTENT_PAD_X, 16.0);
+        assert_eq!(crate::ui::layout_util::SPLIT_PANE_CONTENT_PAD_Y, 16.0);
+        assert_eq!(crate::ui::layout_util::SPLIT_PANE_FIELD_TEXT_PAD_X, 12.0);
+    }
+
+    #[test]
+    fn split_manager_columns_share_top_and_bottom_when_left_list_is_short() {
+        let r = measure_aligned_split_row(true, false);
+        assert_split_edges_line_up(&r, "short left");
+    }
+
+    #[test]
+    fn split_manager_columns_share_top_and_bottom_when_left_list_is_long() {
+        let r = measure_aligned_split_row(false, false);
+        assert_split_edges_line_up(&r, "long left");
+    }
+
+    #[test]
+    fn split_manager_columns_stay_aligned_if_inner_content_requests_body_height() {
+        // Callers used to set_min_height(body_h) inside the 16px padded
+        // content, which made used height body_h+32 and shifted the divider.
+        let r = measure_aligned_split_row(true, true);
+        assert_split_edges_line_up(&r, "inner min height");
+    }
+
+    #[test]
+    fn split_manager_columns_unfilled_also_shares_top_and_bottom() {
+        let ctx = ctx_with_ui_fonts();
+        let theme = crate::ui::theme::Theme::dark();
+        let mut tops = None;
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    let body_h = 260.0;
+                    let left_w = 180.0;
+                    let cols =
+                        super::SplitManagerColumns::begin_unfilled(ui, &theme, left_w, body_h);
+                    cols.show_left(ui, |ui| {
+                        ui.label("short");
+                    });
+                    cols.show_right(ui, |ui| {
+                        for i in 0..30 {
+                            ui.label(format!("row {i}"));
+                        }
+                    });
+                    tops = Some((cols.left, cols.div, cols.right));
+                });
+            });
+        });
+        let (left, div, right) = tops.expect("unfilled columns were not measured");
+        const EPS: f32 = 0.51;
+        assert!((left.min.y - div.min.y).abs() < EPS && (div.min.y - right.min.y).abs() < EPS);
+        assert!((left.max.y - div.max.y).abs() < EPS && (div.max.y - right.max.y).abs() < EPS);
+        assert!((left.height() - 260.0).abs() < EPS);
     }
 }
