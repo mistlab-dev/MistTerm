@@ -152,6 +152,31 @@ pub fn show_split_manager_row_flush_bottom<R>(
     show_split_manager_row_ex(ui, theme, true, add_contents)
 }
 
+/// 分栏行顶边贴着上一控件（通常是工具栏）的底边，同时贴对话框底（#544）。
+///
+/// 右栏底色等于面板底色，若工具栏和分栏之间再留 `separator` 或 `item_spacing`，
+/// 「编辑」区会看起来从工具栏底下开始，左列表和中缝却从空隙下沿才开始。
+/// 本函数只把这一行接到上一控件，栏内仍恢复原来的垂直间距和 16px 内容内边。
+pub fn show_split_manager_row_flush_top_and_bottom<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    // 上一控件结束后，光标往往已经加上了 item_spacing.y；只把 spacing 置 0
+    // 不会把光标拉回去。先退回这段间距，再禁止再加，分栏顶才能贴住工具栏底。
+    let prev_y = ui.spacing().item_spacing.y;
+    if prev_y != 0.0 {
+        ui.add_space(-prev_y);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let out = show_split_manager_row_flush_bottom(ui, theme, |ui| {
+        ui.spacing_mut().item_spacing.y = prev_y;
+        add_contents(ui)
+    });
+    ui.spacing_mut().item_spacing.y = prev_y;
+    out
+}
+
 fn show_split_manager_row_ex<R>(
     ui: &mut Ui,
     theme: &Theme,
@@ -1498,6 +1523,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     struct AlignedSplitRects {
         body_h: f32,
+        toolbar_bottom: f32,
         left: egui::Rect,
         div: egui::Rect,
         right: egui::Rect,
@@ -1522,11 +1548,15 @@ mod tests {
                         ui.set_clip_rect(frame);
                         ui.set_min_size(frame.size());
                         crate::ui::chrome::modal_content_frame(&theme).show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            // Match the app theme: 8px vertical item spacing plus a
+                            // 6px separator would otherwise leave ~22px above the
+                            // split row. The production helper must cancel that.
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                            let toolbar = ui.horizontal(|ui| {
                                 ui.label("toolbar");
                             });
-                            ui.separator();
-                            crate::ui::chrome::show_split_manager_row_flush_bottom(
+                            let toolbar_bottom = toolbar.response.rect.max.y;
+                            crate::ui::chrome::show_split_manager_row_flush_top_and_bottom(
                                 ui,
                                 &theme,
                                 |ui| {
@@ -1575,6 +1605,7 @@ mod tests {
                                     });
                                     measured = Some(AlignedSplitRects {
                                         body_h,
+                                        toolbar_bottom,
                                         left: cols.left,
                                         div: cols.div,
                                         right: cols.right,
@@ -1596,6 +1627,19 @@ mod tests {
         assert!(
             (r.left.min.y - r.div.min.y).abs() < EPS && (r.div.min.y - r.right.min.y).abs() < EPS,
             "{label}: tops must line up left={:?} div={:?} right={:?}",
+            r.left.min.y,
+            r.div.min.y,
+            r.right.min.y
+        );
+        // #544 Fail on eeb1cdd6: left/divider already lined up with each other,
+        // but started ~23px below the toolbar, while the right editor chrome
+        // looked flush because detail fill equals the panel surface.
+        assert!(
+            (r.left.min.y - r.toolbar_bottom).abs() < EPS
+                && (r.div.min.y - r.toolbar_bottom).abs() < EPS
+                && (r.right.min.y - r.toolbar_bottom).abs() < EPS,
+            "{label}: shared top must be the toolbar bottom (no extra top inset on the left/divider); toolbar_bottom={:?} left={:?} div={:?} right={:?}",
+            r.toolbar_bottom,
             r.left.min.y,
             r.div.min.y,
             r.right.min.y
@@ -1702,5 +1746,57 @@ mod tests {
         assert!((left.min.y - div.min.y).abs() < EPS && (div.min.y - right.min.y).abs() < EPS);
         assert!((left.max.y - div.max.y).abs() < EPS && (div.max.y - right.max.y).abs() < EPS);
         assert!((left.height() - 260.0).abs() < EPS);
+    }
+
+    #[test]
+    fn split_detail_fill_matches_panel_surface() {
+        // Why a gap above the split only shows on the left/divider: the right
+        // editor fill is the panel surface, so it visually runs up into any
+        // leftover band under the toolbar.
+        let dark = crate::ui::theme::Theme::dark();
+        assert_eq!(dark.color_split_detail_fill(), dark.surface_panel());
+    }
+
+    #[test]
+    fn toolbar_separator_and_item_spacing_would_leave_a_visible_top_gap() {
+        // Counterfactual for the #544 top-edge Fail: the pre-fix pattern
+        // (8px item spacing + default 6px separator + 8px spacing) leaves a
+        // band under the toolbar. This test locks that measurement so the
+        // flush helper cannot be replaced by "put the separator back".
+        let ctx = ctx_with_ui_fonts();
+        let theme = crate::ui::theme::Theme::dark();
+        let mut gap = None;
+        run_pass_and_drop_textures(&ctx, |ctx| {
+            ctx.root_ui(|root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    let toolbar = ui.horizontal(|ui| {
+                        ui.label("toolbar");
+                    });
+                    ui.separator();
+                    crate::ui::chrome::show_split_manager_row_flush_bottom(ui, &theme, |ui| {
+                        let body_h = ui.available_height().max(180.0);
+                        let cols = super::SplitManagerColumns::begin(ui, &theme, 240.0, body_h);
+                        gap = Some((
+                            cols.left.min.y - toolbar.response.rect.max.y,
+                            cols.left.min.y,
+                            cols.div.min.y,
+                            cols.right.min.y,
+                        ));
+                    });
+                });
+            });
+        });
+        let (g, left_y, div_y, right_y) = gap.expect("gap was not measured");
+        const EPS: f32 = 0.51;
+        assert!(
+            (left_y - div_y).abs() < EPS && (div_y - right_y).abs() < EPS,
+            "the old pattern already lined the three columns up with each other"
+        );
+        // 8 + 6 + 8 = 22, matching the ~23px product measurement.
+        assert!(
+            (g - 22.0).abs() < 1.5,
+            "expected ~22px toolbar-to-split gap from item_spacing + separator, got {g}"
+        );
     }
 }
