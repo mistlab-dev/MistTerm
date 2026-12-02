@@ -1924,19 +1924,21 @@ impl MistTermApp {
                     };
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut mode, option, label);
-                        // 降级说明放在对应选项旁，而不是单独一段。
-                        if option == crate::core::AlertNotifyMode::SystemNotify {
-                            ui.label(
-                                egui::RichText::new(crate::i18n::tr(
-                                    ctx,
-                                    "Falls back to an in-app alert if the OS denies permission.",
-                                    "系统拒绝权限时自动降级为应用内告警。",
-                                ))
-                                .size(theme.font_size_small())
-                                .color(text_low),
-                            );
-                        }
                     });
+                    // 降级说明放在对应选项下方独立一行：放在单选旁会被水平行
+                    // 裁掉（#546，英文长句在默认对话框宽度下显示不全）。
+                    if option == crate::core::AlertNotifyMode::SystemNotify {
+                        crate::ui::chrome::form_indented_helper(
+                            ui,
+                            crate::i18n::tr(
+                                ctx,
+                                "Falls back to an in-app alert if the OS denies permission.",
+                                "系统拒绝权限时自动降级为应用内告警。",
+                            ),
+                            theme.font_size_small(),
+                            text_low,
+                        );
+                    }
                 }
                 if mode != self.app_settings.monitor_alert.notify_mode {
                     self.app_settings.monitor_alert.notify_mode = mode;
@@ -2264,6 +2266,96 @@ mod tests {
         assert!(out.ends_with("logs") || out.ends_with("/logs") || out.contains('…'));
         assert!(out.chars().count() <= 16);
         assert!(out.contains('…'));
+    }
+}
+
+#[cfg(test)]
+mod monitor_alerts_helper_tests {
+    // #546：Preferences → Monitor alerts 卡里「System notification」旁的英文
+    // 降级说明在默认对话框宽度下被右侧裁掉。修复后说明独占一行并自动换行。
+    // 文案本身必须保持原句，不得借机改写。
+
+    const EN_HELPER: &str = "Falls back to an in-app alert if the OS denies permission.";
+    const ZH_HELPER: &str = "系统拒绝权限时自动降级为应用内告警。";
+
+    /// 文案回归：英/中都必须还是完整原句。
+    #[test]
+    fn helper_copy_is_unchanged() {
+        let ctx = egui::Context::default();
+        assert_eq!(
+            crate::i18n::tr(&ctx, EN_HELPER, ZH_HELPER),
+            EN_HELPER,
+            "英文降级说明必须保持原句"
+        );
+    }
+
+    /// 布局回归：默认 Preferences 对话框宽度下，辅助说明必须完整排下
+    /// （默认宽度单行即可完整显示；更窄时允许换行），不得被单选行裁断。
+    #[test]
+    fn helper_wraps_within_default_dialog_width() {
+        let theme = crate::ui::theme::Theme::dark();
+        let text = EN_HELPER;
+        // 默认 Preferences 对话框的卡内可用宽度（#534/#540 token 后的窄卡）。
+        let available_w = 320.0_f32;
+        // 字体要在首次 run() 之后才可用，galley 测量与排版一起放进 run_pass。
+        let painted = egui::Context::default();
+        let recorded: std::cell::RefCell<Option<egui::Rect>> = std::cell::RefCell::new(None);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(available_w, 400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = painted.run_pass(raw, |pctx| {
+            let font = egui::FontId::proportional(theme.font_size_small());
+            let galley = pctx.fonts_mut(|f| {
+                f.layout(text.to_owned(), font, egui::Color32::WHITE, available_w)
+            });
+            assert!(
+                galley.size().x <= available_w + 0.5,
+                "辅助说明排版宽度 {} 超出可用宽度 {}，会被右侧裁掉",
+                galley.size().x,
+                available_w
+            );
+            pctx.root_ui(|root| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(root, |ui| {
+                        ui.set_min_width(available_w);
+                        ui.set_max_width(available_w);
+                        crate::ui::chrome::form_indented_helper(
+                            ui,
+                            text.to_owned(),
+                            theme.font_size_small(),
+                            egui::Color32::WHITE,
+                        );
+                        *recorded.borrow_mut() = Some(ui.min_rect());
+                    });
+            });
+        });
+        // 首次 run_pass 会注册字体纹理 delta，drop 时要求先消费；
+        // 显式 free 掉 delta 里的纹理，避免测试 teardown panic。
+        for (id, _) in out.textures_delta.set.drain() {
+            painted.tex_manager().write().free(id);
+        }
+        for id in out.textures_delta.free.drain() {
+            painted.tex_manager().write().free(id);
+        }
+        let rect = recorded
+            .into_inner()
+            .expect("paint pass 必须实际执行");
+        assert!(
+            rect.width() <= available_w + 0.5,
+            "form_indented_helper 渲染宽度 {} 超出可用宽度 {}",
+            rect.width(),
+            available_w
+        );
+        assert!(
+            rect.height() >= theme.font_size_small() * 1.2,
+            "辅助说明至少要占一行行高，高度 {} 异常",
+            rect.height()
+        );
     }
 }
 
