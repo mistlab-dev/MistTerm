@@ -68,6 +68,17 @@ pub fn form_field_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add(egui::Label::new(rich_form_label(theme, text)).selectable(false));
 }
 
+/// #546：卡内缩进的辅助说明，占满可用宽度并自动换行，长句不会被右侧裁掉。
+pub fn form_indented_helper(ui: &mut Ui, text: impl Into<String>, size: f32, color: Color32) {
+    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+        ui.label(
+            RichText::new(text.into())
+                .size(size)
+                .color(color),
+        );
+    });
+}
+
 
 /// 曾用于卡内子项分隔线；线感始终偏重，已改为无操作，保留调用点以免大面积改布局。
 pub fn settings_row_divider(_ui: &mut Ui, _theme: &Theme) {}
