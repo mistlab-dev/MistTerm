@@ -357,11 +357,11 @@ fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: On
             optional: true,
         },
         OnboardStep {
-            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需 API Key）").to_string(),
+            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需密钥）").to_string(),
             detail: crate::i18n::tr(
                 ctx,
                 "View → AI Assistant: ask in natural language (e.g. check disk on all servers). The built-in planner runs read-only ops without an API key; add a key only for chat / LLM planning.",
-                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需 API Key 即可执行只读运维；对话与 LLM 规划才需配置 Key。",
+                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。",
             )
             .to_string(),
             done: status.ai_configured,
