@@ -177,6 +177,30 @@ pub fn show_split_manager_row_flush_top_and_bottom<R>(
     out
 }
 
+/// #555：工具栏和下方分栏之间留一条可见的竖向空隙（与 16px 内边同量级），
+/// 三个区块不再贴死。空隙加在工具栏之后、分栏之前；分栏本身仍然顶底对齐（#544），
+/// 左列表、中缝、右编辑区还是同一条顶边和同一条底边，栏内 16px 内容内边不变（#536 / #540）。
+pub fn show_split_manager_row_gap_below_toolbar<R>(
+    ui: &mut Ui,
+    theme: &Theme,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let prev_y = ui.spacing().item_spacing.y;
+    // 先退回工具栏结束后已经加上的 item_spacing.y，再补一条固定的 16px 空隙，
+    // 这样空隙高度不随全局 spacing 设置漂移。
+    if prev_y != 0.0 {
+        ui.add_space(-prev_y);
+    }
+    ui.add_space(theme.spacing_modal_content_x());
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let out = show_split_manager_row_flush_bottom(ui, theme, |ui| {
+        ui.spacing_mut().item_spacing.y = prev_y;
+        add_contents(ui)
+    });
+    ui.spacing_mut().item_spacing.y = prev_y;
+    out
+}
+
 fn show_split_manager_row_ex<R>(
     ui: &mut Ui,
     theme: &Theme,

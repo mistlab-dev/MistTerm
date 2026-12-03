@@ -101,8 +101,9 @@ impl SendSequenceDialog {
                         .color(theme.text_tertiary()),
                     );
                     ui.add_space(theme.spacing_sm());
+                    // #555：标题/说明和下方分栏之间同样留 16px 空隙，不再贴死。
                     let body_h = (ui.available_height() - 48.0).max(200.0);
-                    crate::ui::chrome::show_split_manager_row(ui, theme, |ui| {
+                    crate::ui::chrome::show_split_manager_row_gap_below_toolbar(ui, theme, |ui| {
                         let content_w = ui.available_width();
                         ui.set_min_width(content_w);
                         let list_w = content_w * 0.34;
