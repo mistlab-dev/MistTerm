@@ -765,10 +765,10 @@ impl FragmentLibraryState {
                 });
 
                 // 主内容区占满窗口剩余高度。分栏行先抵消弹窗左右和下边 16px，再在栏内统一 16px（#536 / #540）。
-                // #544：左列表、分隔线、右编辑区对齐到同一条顶边和同一条底边，顶边贴着工具栏底边。
-                // 不要在工具栏和分栏之间再加 separator / item_spacing：右栏底色等于面板底色，
-                // 空隙会让「编辑」看起来从工具栏底下开始，左列表和中缝却矮一截。
-                chrome::show_split_manager_row_flush_top_and_bottom(ui, theme, |ui| {
+                // #544：左列表、分隔线、右编辑区对齐到同一条顶边和同一条底边。
+                // #555：工具栏和分栏之间留一条可见的 16px 竖向空隙（show_split_manager_row_gap_below_toolbar），
+                // 三个区块不再贴死；分栏本身仍顶底对齐，栏内间距恢复原值。
+                chrome::show_split_manager_row_gap_below_toolbar(ui, theme, |ui| {
                     let body_h = ui.available_height().max(180.0);
                     let row_w = ui.available_width();
                     let left_col = clamp_f32(row_w * 0.355, 120.0, 340.0_f32.min(row_w.max(120.0)));
