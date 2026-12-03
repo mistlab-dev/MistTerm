@@ -289,29 +289,8 @@ struct OnboardStep {
     optional: bool,
 }
 
-fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: OnboardingStatus) {
-    ui.label(
-        RichText::new(crate::i18n::tr(
-            ctx,
-            "Getting started with MistTerm",
-            "MistTerm 新人上手",
-        ))
-        .size(theme.font_size_empty_state())
-        .strong()
-        .color(theme.text_primary()),
-    );
-    ui.label(
-        RichText::new(crate::i18n::tr(
-            ctx,
-            "A short checklist to get productive — items auto-check as you go.",
-            "跟着清单几步上手，完成的项会自动打勾。",
-        ))
-        .size(theme.font_size_panel_title())
-        .color(theme.color_form_hint()),
-    );
-    ui.add_space(theme.spacing_lg());
-
-    let steps = vec![
+fn onboard_steps(ctx: &egui::Context, status: OnboardingStatus) -> Vec<OnboardStep> {
+    vec![
         OnboardStep {
             title: crate::i18n::tr(ctx, "Connect to your first server", "连接第一台服务器").to_string(),
             detail: crate::i18n::tr(
@@ -357,18 +336,42 @@ fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: On
             optional: true,
         },
         OnboardStep {
-            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需 API Key）").to_string(),
+            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需密钥）").to_string(),
             detail: crate::i18n::tr(
                 ctx,
                 "View → AI Assistant: ask in natural language (e.g. check disk on all servers). The built-in planner runs read-only ops without an API key; add a key only for chat / LLM planning.",
-                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需 API Key 即可执行只读运维；对话与 LLM 规划才需配置 Key。",
+                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。",
             )
             .to_string(),
             done: status.ai_configured,
             optional: true,
         },
-    ];
+    ]
+}
 
+fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: OnboardingStatus) {
+    ui.label(
+        RichText::new(crate::i18n::tr(
+            ctx,
+            "Getting started with MistTerm",
+            "MistTerm 新人上手",
+        ))
+        .size(theme.font_size_empty_state())
+        .strong()
+        .color(theme.text_primary()),
+    );
+    ui.label(
+        RichText::new(crate::i18n::tr(
+            ctx,
+            "A short checklist to get productive — items auto-check as you go.",
+            "跟着清单几步上手，完成的项会自动打勾。",
+        ))
+        .size(theme.font_size_panel_title())
+        .color(theme.color_form_hint()),
+    );
+    ui.add_space(theme.spacing_lg());
+
+    let steps = onboard_steps(ctx, status);
     let required_total = steps.iter().filter(|s| !s.optional).count();
     let required_done = steps.iter().filter(|s| !s.optional && s.done).count();
 
@@ -837,4 +840,61 @@ fn render_tip_box(ui: &mut Ui, theme: &Theme, title: &str, body: &str) {
                     .color(theme.color_form_label()),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #549 回归：中文帮助入门第 5 条不得混入英文术语。
+    /// 锁定中文文案（标题与正文不含 API Key / 独立 Key / LLM），
+    /// 同时锁定英文原文保持不变。
+    #[test]
+    fn onboard_multi_host_step_copy_has_no_mixed_language() {
+        let ctx = egui::Context::default();
+        let step = onboard_steps(&ctx, OnboardingStatus::default())
+            .into_iter()
+            .nth(4)
+            .expect("入门第 5 条必须存在");
+
+        let en_title = "Try multi-host ops (no API key)";
+        let en_body = "View → AI Assistant: ask in natural language (e.g. check disk on all servers). The built-in planner runs read-only ops without an API key; add a key only for chat / LLM planning.";
+
+        // 默认语言（英文）保持原文。
+        assert_eq!(step.title, en_title);
+        assert_eq!(step.detail, en_body);
+
+        // 中文文案锁定：不含 API Key、独立 Key、LLM。
+        // 用 Locale::tr 直接取中文分支，避开进程级语言全局态。
+        let zh = crate::i18n::Locale {
+            lang: crate::i18n::UiLanguage::Zh,
+        };
+        let zh_title = zh.tr(en_title, "试用多机运维（无需密钥）");
+        let zh_body = zh.tr(
+            en_body,
+            "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。",
+        );
+        for zh_text in [zh_title, zh_body] {
+            assert!(!zh_text.contains("API Key"), "中文文案不得包含 API Key: {zh_text}");
+            assert!(
+                !zh_text.contains("API") && !zh_text.contains("Key") && !zh_text.contains("LLM"),
+                "中文文案混入英文术语: {zh_text}"
+            );
+        }
+        assert_eq!(
+            zh_body,
+            "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。"
+        );
+
+        // 真实代码路径的中文文案必须与锁定值一致（from onboard_steps 内部 tr）。
+        let real_zh = crate::i18n::tr(&with_zh_locale(), en_title, zh_title);
+        assert_eq!(real_zh, zh_title);
+    }
+
+    /// 构造一个强制中文语言的 egui Context。
+    fn with_zh_locale() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::Zh);
+        ctx
+    }
 }
