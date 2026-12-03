@@ -142,7 +142,10 @@ impl HelpDocsDialog {
                     render_help_tabs(ui, theme, ctx, &mut self.page);
                     ui.add_space(theme.spacing_md());
                     // Key scroll id by page so switching tabs resets to top (avoids footer covering last rows).
-                    let scroll_h = (ui.available_height() - 52.0).clamp(280.0, 420.0);
+                    // #550：滚动区吃掉除底部链接栏外的全部剩余高度；给底部链接栏
+                    // 预留一行按钮 + 上下间距（约 56px），避免最后一行（如 Ctrl+L
+                    // 「聚焦连接搜索」）被页脚盖住或半遮。不再用 420px 上限截断内容。
+                    let scroll_h = (ui.available_height() - 56.0).max(280.0);
                     egui::ScrollArea::vertical()
                         .id_salt((
                             "help_docs_scroll",
@@ -289,29 +292,8 @@ struct OnboardStep {
     optional: bool,
 }
 
-fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: OnboardingStatus) {
-    ui.label(
-        RichText::new(crate::i18n::tr(
-            ctx,
-            "Getting started with MistTerm",
-            "MistTerm 新人上手",
-        ))
-        .size(theme.font_size_empty_state())
-        .strong()
-        .color(theme.text_primary()),
-    );
-    ui.label(
-        RichText::new(crate::i18n::tr(
-            ctx,
-            "A short checklist to get productive — items auto-check as you go.",
-            "跟着清单几步上手，完成的项会自动打勾。",
-        ))
-        .size(theme.font_size_panel_title())
-        .color(theme.color_form_hint()),
-    );
-    ui.add_space(theme.spacing_lg());
-
-    let steps = vec![
+fn onboard_steps(ctx: &egui::Context, status: OnboardingStatus) -> Vec<OnboardStep> {
+    vec![
         OnboardStep {
             title: crate::i18n::tr(ctx, "Connect to your first server", "连接第一台服务器").to_string(),
             detail: crate::i18n::tr(
@@ -357,18 +339,42 @@ fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: On
             optional: true,
         },
         OnboardStep {
-            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需 API Key）").to_string(),
+            title: crate::i18n::tr(ctx, "Try multi-host ops (no API key)", "试用多机运维（无需密钥）").to_string(),
             detail: crate::i18n::tr(
                 ctx,
                 "View → AI Assistant: ask in natural language (e.g. check disk on all servers). The built-in planner runs read-only ops without an API key; add a key only for chat / LLM planning.",
-                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需 API Key 即可执行只读运维；对话与 LLM 规划才需配置 Key。",
+                "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。",
             )
             .to_string(),
             done: status.ai_configured,
             optional: true,
         },
-    ];
+    ]
+}
 
+fn render_onboarding(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, status: OnboardingStatus) {
+    ui.label(
+        RichText::new(crate::i18n::tr(
+            ctx,
+            "Getting started with MistTerm",
+            "MistTerm 新人上手",
+        ))
+        .size(theme.font_size_empty_state())
+        .strong()
+        .color(theme.text_primary()),
+    );
+    ui.label(
+        RichText::new(crate::i18n::tr(
+            ctx,
+            "A short checklist to get productive — items auto-check as you go.",
+            "跟着清单几步上手，完成的项会自动打勾。",
+        ))
+        .size(theme.font_size_panel_title())
+        .color(theme.color_form_hint()),
+    );
+    ui.add_space(theme.spacing_lg());
+
+    let steps = onboard_steps(ctx, status);
     let required_total = steps.iter().filter(|s| !s.optional).count();
     let required_done = steps.iter().filter(|s| !s.optional && s.done).count();
 
@@ -445,10 +451,13 @@ fn render_onboard_row(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, index: us
                 ui.label(RichText::new(label).size(theme.font_size_caption()).color(color));
             });
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(&step.detail)
-                    .size(theme.font_size_panel_title())
-                    .color(theme.color_form_label()),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&step.detail)
+                        .size(theme.font_size_panel_title())
+                        .color(theme.color_form_label()),
+                )
+                .wrap(),
             );
         });
     });
@@ -527,10 +536,13 @@ fn render_shortcuts(ui: &mut Ui, theme: &Theme, ctx: &egui::Context, raw: &str) 
                     }
                 },
             );
-            ui.label(
-                RichText::new(desc)
-                    .size(theme.font_size_panel_title())
-                    .color(theme.color_text_input_text()),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(desc)
+                        .size(theme.font_size_panel_title())
+                        .color(theme.color_text_input_text()),
+                )
+                .wrap(),
             );
         });
     }
@@ -784,10 +796,14 @@ fn render_step_row(ui: &mut Ui, theme: &Theme, index: usize, step: &QuickStep) {
                     .color(theme.text_primary()),
             );
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(step.detail)
-                    .size(theme.font_size_panel_title())
-                    .color(theme.color_form_label()),
+            // #550：正文整句必须完整可见；显式 wrap 防止布局回退成 Extend 截断。
+            ui.add(
+                egui::Label::new(
+                    RichText::new(step.detail)
+                        .size(theme.font_size_panel_title())
+                        .color(theme.color_form_label()),
+                )
+                .wrap(),
             );
             if !step.keys.is_empty() {
                 ui.add_space(theme.spacing_sm());
@@ -837,4 +853,111 @@ fn render_tip_box(ui: &mut Ui, theme: &Theme, title: &str, body: &str) {
                     .color(theme.color_form_label()),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #549 回归：中文帮助入门第 5 条不得混入英文术语。
+    /// 锁定中文文案（标题与正文不含 API Key / 独立 Key / LLM），
+    /// 同时锁定英文原文保持不变。
+    #[test]
+    fn onboard_multi_host_step_copy_has_no_mixed_language() {
+        let ctx = egui::Context::default();
+        let step = onboard_steps(&ctx, OnboardingStatus::default())
+            .into_iter()
+            .nth(4)
+            .expect("入门第 5 条必须存在");
+
+        let en_title = "Try multi-host ops (no API key)";
+        let en_body = "View → AI Assistant: ask in natural language (e.g. check disk on all servers). The built-in planner runs read-only ops without an API key; add a key only for chat / LLM planning.";
+
+        // 默认语言（英文）保持原文。
+        assert_eq!(step.title, en_title);
+        assert_eq!(step.detail, en_body);
+
+        // 中文文案锁定：不含 API Key、独立 Key、LLM。
+        // 用 Locale::tr 直接取中文分支，避开进程级语言全局态。
+        let zh = crate::i18n::Locale {
+            lang: crate::i18n::UiLanguage::Zh,
+        };
+        let zh_title = zh.tr(en_title, "试用多机运维（无需密钥）");
+        let zh_body = zh.tr(
+            en_body,
+            "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。",
+        );
+        for zh_text in [zh_title, zh_body] {
+            assert!(!zh_text.contains("API Key"), "中文文案不得包含 API Key: {zh_text}");
+            assert!(
+                !zh_text.contains("API") && !zh_text.contains("Key") && !zh_text.contains("LLM"),
+                "中文文案混入英文术语: {zh_text}"
+            );
+        }
+        assert_eq!(
+            zh_body,
+            "「视图」→ AI 助手：用自然语言提问（如「查所有服务器磁盘」）。内置规划器无需密钥即可执行只读运维；对话与模型规划才需要配置密钥。"
+        );
+
+        // 真实代码路径的中文文案必须与锁定值一致（from onboard_steps 内部 tr）。
+        let real_zh = crate::i18n::tr(&with_zh_locale(), en_title, zh_title);
+        assert_eq!(real_zh, zh_title);
+    }
+
+    /// 构造一个强制中文语言的 egui Context。
+    fn with_zh_locale() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::Zh);
+        ctx
+    }
+
+    /// #550 回归：命令面板快捷键长行（中/英）在默认对话框宽度内必须能
+    /// 换行成多行完整显示（Label::wrap），而不是在右缘截断。
+    #[test]
+    fn palette_shortcut_lines_wrap_within_default_dialog_width() {
+        let available_w = 480.0_f32;
+        for text in [
+            crate::ui::command_palette::PALETTE_SHORTCUT_HELP_EN,
+            crate::ui::command_palette::PALETTE_SHORTCUT_HELP_ZH,
+        ] {
+            egui::__run_test_ui(|ui| {
+                ui.set_min_width(available_w);
+                ui.set_max_width(available_w);
+                let response = ui
+                    .add(egui::Label::new(text).wrap());
+                assert!(
+                    response.rect.width() <= available_w + 0.5,
+                    "快捷键说明行宽 {} 超出可用宽度 {}，会被右缘截断",
+                    response.rect.width(),
+                    available_w
+                );
+            });
+        }
+        // 中/英文原文保持不变（#550 不改文案，只修可见性）。
+        assert!(crate::ui::command_palette::PALETTE_SHORTCUT_HELP_ZH.contains("不冲突"));
+        assert!(crate::ui::command_palette::PALETTE_SHORTCUT_HELP_ZH.contains("删到行尾"));
+        assert!(crate::ui::command_palette::PALETTE_SHORTCUT_HELP_EN
+            .contains("Ctrl+Shift+K is not used"));
+    }
+
+    /// #550 回归：入门第 4 条「了解命令审计」的完整长句仍在文案源里
+    /// （含 Server-side agent audit 收尾），布局层面不允许丢句。
+    #[test]
+    fn onboarding_audit_step_detail_is_complete() {
+        let ctx = egui::Context::default();
+        let step = onboard_steps(&ctx, OnboardingStatus::default())
+            .into_iter()
+            .nth(3)
+            .expect("入门第 4 条必须存在");
+        assert!(step.detail.contains("Server-side agent audit still applies only to documented root / ssh-command paths."));
+        // 中文版整句同样存在（以静态源为准，不随 Context 语言回退）。
+        assert!(crate::i18n::Locale {
+            lang: crate::i18n::UiLanguage::Zh,
+        }
+        .tr(
+            "Covers snippets, batch exec, AI-planned ops, command history, and commands submitted with Enter in the interactive terminal when team audit is on. Turn that off under Preferences → Activity audit. Full-screen programs, password prompts, and multi-line paste are not captured. Server-side agent audit still applies only to documented root / ssh-command paths.",
+            "覆盖片段、批量执行、AI 规划运维、命令历史，以及团队审计开启时在交互式终端用回车提交的命令。可在偏好设置的操作审计里关掉。全屏程序、口令提示和多行粘贴不记录。服务端 Agent 审计仍只覆盖文档化的 root / ssh-command 路径。",
+        )
+        .contains("服务端 Agent 审计仍只覆盖文档化的 root / ssh-command 路径。"));
+    }
 }

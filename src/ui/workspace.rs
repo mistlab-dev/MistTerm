@@ -999,17 +999,22 @@ impl MistTermApp {
                                 );
                                 ui.add_space(theme.spacing_panel_gap());
                                 egui::ScrollArea::vertical()
-                                    .max_height(200.0)
+                                    .max_height(ui.available_height().max(120.0))
                                     .auto_shrink([false; 2])
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
                                         for line in shortcuts.lines() {
-                                            ui.label(
-                                                egui::RichText::new(line)
-                                                    .font(egui::FontId::monospace(
-                                                        theme.font_size_small(),
-                                                    ))
-                                                    .color(theme.color_sidebar_icon()),
+                                            // #550：长行（如命令面板 Ctrl+K 说明）必须换行到
+                                            // 完整显示，而不是在卡片右缘截断；中英文一致。
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line)
+                                                        .font(egui::FontId::monospace(
+                                                            theme.font_size_small(),
+                                                        ))
+                                                        .color(theme.color_sidebar_icon()),
+                                                )
+                                                .wrap(),
                                             );
                                         }
                                     });

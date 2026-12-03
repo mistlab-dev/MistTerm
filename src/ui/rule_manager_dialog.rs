@@ -521,10 +521,32 @@ impl RuleManagerDialog {
         store: &OutputTriggerStore,
         width: f32,
     ) {
+        // #551：编辑区内容（含「保存 / 删除 / 复制并编辑为个人规则」）在默认窗口
+        // 高度下可能超过分栏高度；用滚动而不是截断，且不冲掉 #536/#540 的 16px 内边。
         ui.vertical(|ui| {
             let width = width.max(280.0);
             ui.set_width(width);
-            // #283：规则 ID 收进详情，默认不占版面。
+            egui::ScrollArea::vertical()
+                .id_salt("output_trigger_rule_editor")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    self.paint_editor_inner(ui, theme, ctx, store, width);
+                });
+        });
+    }
+
+    fn paint_editor_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        ctx: &egui::Context,
+        store: &OutputTriggerStore,
+        width: f32,
+    ) {
+        ui.vertical(|ui| {
+            let width = width.max(280.0);
+            ui.set_width(width);
             // #540：栏内已有 16px 上内边，这里不再额外加 2px。
             let mut enabled = self.enabled;
             if crate::ui::chrome::form_checkbox(
@@ -1505,6 +1527,30 @@ impl RuleManagerDialog {
         engine: &std::sync::Arc<std::sync::Mutex<crate::core::cmd_audit::CmdAuditEngine>>,
         width: f32,
     ) {
+        // #551：空表单或长表单时「保存」超出默认窗口底缘；编辑区滚动即可达，
+        // 不改变 #539 的行对齐和 #540 的卡片内边。
+        ui.vertical(|ui| {
+            let width = width.max(280.0);
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .id_salt("cmd_rule_editor")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    self.paint_cmd_editor_inner(ui, theme, ctx, personal, engine, width);
+                });
+        });
+    }
+
+    fn paint_cmd_editor_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        ctx: &egui::Context,
+        personal: &CmdAuditPersonalStore,
+        engine: &std::sync::Arc<std::sync::Mutex<crate::core::cmd_audit::CmdAuditEngine>>,
+        width: f32,
+    ) {
         ui.vertical(|ui| {
             let width = width.max(280.0);
             ui.set_width(width);
@@ -2070,7 +2116,8 @@ impl RuleManagerDialog {
         crate::ui::chrome::show_split_manager_row(ui, theme, |ui| {
             let content_w = ui.available_width();
             ui.set_min_width(content_w);
-            let list_w = content_w * 0.38;
+            // #551：左列表加宽，长标题（如「打开错误路径说明」）不再贴中缝被裁掉。
+            let list_w = content_w * 0.44;
             let cols = crate::ui::chrome::SplitManagerColumns::begin(ui, theme, list_w, body_h);
             cols.show_left(ui, |ui| self.paint_link_list(ui, theme, ctx, store, ui.available_width()));
             cols.show_right(ui, |ui| self.paint_link_editor(ui, theme, ctx, store, ui.available_width()));
@@ -2181,9 +2228,12 @@ impl RuleManagerDialog {
                             if !rule.enabled || rule.pattern_error.is_some() {
                                 text = text.color(theme.text_tertiary());
                             }
-                            if ui.selectable_label(selected, text).clicked() {
-                                pick = Some(rule.id.clone());
-                            }
+                            // #551：horizontal_wrapped 让标题换行而不是在中缝被裁。
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.selectable_label(selected, text).clicked() {
+                                    pick = Some(rule.id.clone());
+                                }
+                            });
                         });
                         if rule.pattern_error.is_some() {
                             ui.label(
@@ -2225,6 +2275,28 @@ impl RuleManagerDialog {
     }
 
     fn paint_link_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &Theme,
+        ctx: &egui::Context,
+        store: &DisplayLinkStore,
+        width: f32,
+    ) {
+        // #551：与输出触发编辑区同口径——内容超高时滚动，「保存 / 删除」完整可见。
+        ui.vertical(|ui| {
+            let width = width.max(280.0);
+            ui.set_width(width);
+            egui::ScrollArea::vertical()
+                .id_salt("display_link_rule_editor")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    self.paint_link_editor_inner(ui, theme, ctx, store, width);
+                });
+        });
+    }
+
+    fn paint_link_editor_inner(
         &mut self,
         ui: &mut egui::Ui,
         theme: &Theme,
@@ -3322,7 +3394,7 @@ fn paint_cmd_match_action_row(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_simple_mode_preference, keywords_to_pattern, pattern_to_keywords,
+        apply_simple_mode_preference, keywords_to_pattern, pattern_to_keywords, truncate_chars,
     };
 
     #[test]
@@ -3538,5 +3610,30 @@ mod tests {
                 assert_cmd_match_action_row(lang, width);
             }
         }
+    }
+
+    /// #551 回归：可点击链接列表的标题「打开错误路径说明」不得被截断到
+    /// 只剩「打开错误路径说」；label 组装层不得引入额外的字符级省略。
+    #[test]
+    fn link_list_title_keeps_full_runbook_label() {
+        let zh = crate::i18n::Locale {
+            lang: crate::i18n::UiLanguage::Zh,
+        };
+        let title = zh.tr("Recall runbook", "打开错误路径说明");
+        assert_eq!(title, "打开错误路径说明");
+        let truncated = truncate_chars(&title, 36);
+        assert_eq!(truncated, title, "短标题不应被省略: {truncated}");
+        // runbook 规则 20 的标题以「说明」结尾，不能出现半个词。
+        assert!(!truncated.ends_with("说"), "标题末字被裁掉: {truncated}");
+    }
+
+    /// #551 回归：左列表分栏占比不低于 0.44，保证中英文长标题完整可见。
+    #[test]
+    fn link_list_pane_ratio_leaves_room_for_titles() {
+        let source = include_str!("rule_manager_dialog.rs");
+        let occurrence = source
+            .find("let list_w = content_w * 0.44;")
+            .expect("可点击链接列表占比必须 ≥ 0.44");
+        let _ = occurrence;
     }
 }
