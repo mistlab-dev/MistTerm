@@ -5949,11 +5949,24 @@ impl TerminalView {
             RightDockSshGate::Ready
         } else if self.is_connecting() {
             RightDockSshGate::Connecting
-        } else if let Some(err) = self.error_message.clone() {
+        } else if let Some(err) = self.ssh_error_for_display() {
             RightDockSshGate::Failed(err)
         } else {
             RightDockSshGate::Disconnected
         }
+    }
+
+    /// #559：连接失败的错误文案在写入 `error_message` 时用的是 `ui_lang_last`
+    /// 快照；若错误在首帧刷新前到达（`ui_lang_last` 仍是默认英文），中文 UI 会
+    /// 永久显示英文错误卡。展示路径（状态栏 / 占位页 / dock 门控）统一走这里，
+    /// 按当前 UI 语言重排，避免陈旧快照固化语言。
+    fn ssh_error_for_display(&self) -> Option<String> {
+        let msg = self.error_message.as_deref()?;
+        let lang = crate::i18n::current_language();
+        if lang == self.ui_lang_last {
+            return Some(msg.to_string());
+        }
+        Some(format_ssh_connect_error(lang, msg))
     }
 
     /// 还没连上时，黑屏中央写清正在连接或失败原因，并提供可操作按钮。
@@ -5962,7 +5975,7 @@ impl TerminalView {
             return;
         }
         let is_connecting = self.is_connecting();
-        let err = self.error_message.clone();
+        let err = self.ssh_error_for_display();
         if !is_connecting && err.is_none() {
             return;
         }
@@ -6158,9 +6171,9 @@ impl TerminalView {
             return None;
         }
         let host_line = self.connection_server_text();
-        let (state_line, state_color) = if let Some(err) = self.error_message.as_deref() {
+        let (state_line, state_color) = if let Some(err) = self.ssh_error_for_display() {
             (
-                truncate_connection_status(err, 36),
+                truncate_connection_status(&err, 36),
                 theme.red_color(),
             )
         } else if self.connected {
@@ -8279,6 +8292,39 @@ mod disconnect_banner_tests {
         view.append_offline_bytes(b"x");
         view.flush_disconnect_input_toast(&ctx);
         assert!(view.take_pending_toast_info().is_some());
+    }
+
+    /// #559 回归：连接错误卡的展示文案必须跟随**当前** UI 语言，而不是
+    /// 写入 `error_message` 时可能陈旧的 `ui_lang_last` 快照（首帧前到达的
+    /// 错误在中文 UI 下曾永久显示英文）。
+    #[test]
+    fn ssh_error_display_refollows_current_language() {
+        let mut view = TerminalView::new();
+        // 模拟首帧前到达的错误：快照仍是默认英文。
+        assert_eq!(view.ui_lang_last, UiLanguage::default());
+        view.error_message = Some(
+            format_ssh_connect_error(UiLanguage::En, "Could not resolve hostname: bad.host").into(),
+        );
+
+        // 进程语言已是中文（设置对话框切换后）但终端尚未走过 show() 刷新快照。
+        crate::i18n::set_process_language(UiLanguage::Zh);
+        let shown = view.ssh_error_for_display().expect("error text present");
+        assert!(shown.contains("无法解析"), "中文 UI 应显示中文错误: {shown}");
+
+        // 英文环境不受影响。
+        crate::i18n::set_process_language(UiLanguage::En);
+        let shown = view.ssh_error_for_display().unwrap();
+        assert!(shown.to_lowercase().contains("resolve"), "英文 UI 保持英文: {shown}");
+
+        // 快照一致时原样返回，不做二次映射。
+        view.ui_lang_last = UiLanguage::Zh;
+        view.error_message = Some("任意原始文案".into());
+        assert_eq!(
+            view.ssh_error_for_display().as_deref(),
+            Some("Connection failed: 任意原始文案"),
+            "快照语言一致时原样返回，不做二次映射"
+        );
+        crate::i18n::set_process_language(UiLanguage::En);
     }
 }
 
