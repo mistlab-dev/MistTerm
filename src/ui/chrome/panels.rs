@@ -1180,7 +1180,7 @@ pub use chrome_menu::{
     apply_context_menu_style, apply_menu_popup_style, measure_popup_menu_row_width,
     menu_item_label, menu_item_label_accel, menu_item_label_accel_shift, menu_theme_check_slot,
     menu_theme_item, menu_toggle_item, popup_menu_button, popup_menu_button_accel,
-    preferences_nav_item,
+    preferences_nav_item, NAV_TEXT_INSET_X,
     popup_menu_button_accel_shift, popup_menu_button_enabled, popup_menu_button_shortcut,
     popup_menu_button_shortcut_enabled, popup_menu_section_label, prime_menu_popup_width,
 };

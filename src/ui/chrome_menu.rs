@@ -61,7 +61,8 @@ pub fn menu_theme_item(ui: &mut Ui, theme: &Theme, selected: bool, name: &str) -
 
 
 /// 设置页左栏导航行（#536）：不要菜单那套「12px 按钮内边 + 勾选槽」，
-/// 否则文字会距栏左缘约 36px。文字由调用方的 16px 栏内边承托，这里不再额外水平缩进。
+/// 否则文字会距栏左缘约 36px。文字由调用方的 16px 栏内边承托。
+/// #562：文字本身再缩进 12px，不再顶着高亮块左缘（与分栏输入框内文字 12px 对齐）。
 pub fn preferences_nav_item(
     ui: &mut Ui,
     theme: &Theme,
@@ -70,10 +71,13 @@ pub fn preferences_nav_item(
 ) -> egui::Response {
     let prev = ui.spacing().button_padding;
     ui.spacing_mut().button_padding = egui::vec2(0.0, prev.y);
-    let response = menu_selectable_row(ui, theme, selected, name, false);
+    let response = menu_selectable_row_inset(ui, theme, selected, name, false, NAV_TEXT_INSET_X);
     ui.spacing_mut().button_padding = prev;
     response
 }
+
+/// 设置左栏导航行文字相对行首（高亮块左缘）的水平缩进。
+pub const NAV_TEXT_INSET_X: f32 = 12.0;
 
 /// 菜单/偏好里的可选行：弱灰悬停/选中底 + 可选左侧 ✓，不再用文本拖选高亮。
 fn menu_selectable_row(
@@ -82,6 +86,17 @@ fn menu_selectable_row(
     selected: bool,
     name: &str,
     with_check: bool,
+) -> egui::Response {
+    menu_selectable_row_inset(ui, theme, selected, name, with_check, 0.0)
+}
+
+fn menu_selectable_row_inset(
+    ui: &mut Ui,
+    theme: &Theme,
+    selected: bool,
+    name: &str,
+    with_check: bool,
+    text_inset_x: f32,
 ) -> egui::Response {
     let px = theme.font_size_menu_item();
     let pad = ui.spacing().button_padding;
@@ -99,7 +114,7 @@ fn menu_selectable_row(
             text_color,
         )
     });
-    let content_w = pad.x * 2.0 + check_w + check_gap + galley.size().x;
+    let content_w = text_inset_x + pad.x * 2.0 + check_w + check_gap + galley.size().x;
     let row_w = menu_row_width(ui, content_w);
     let row_h = (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), Sense::click());
@@ -111,7 +126,7 @@ fn menu_selectable_row(
         ui.painter()
             .rect_filled(rect, rounding, theme.list_row_hover_bg());
     }
-    let mut x = rect.min.x + pad.x;
+    let mut x = rect.min.x + pad.x + text_inset_x;
     if with_check {
         let check_rect = egui::Rect::from_min_size(
             egui::pos2(x, rect.center().y - 9.0),
