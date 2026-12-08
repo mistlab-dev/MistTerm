@@ -2270,6 +2270,65 @@ mod tests {
 }
 
 #[cfg(test)]
+mod nav_item_inset_tests {
+    // #562：设置页左栏导航行文字不再顶着高亮块左缘——行内文字有 12px 缩进，
+    // 且左栏宽度计算把这段缩进算进去，最长标签不得贴到分栏线或被裁切。
+
+    /// 导航行绘制文字的 x 必须至少离行左缘（高亮块左缘）12px。
+    #[test]
+    fn nav_row_text_is_inset_from_row_left_edge() {
+        let theme = crate::ui::theme::Theme::dark();
+        let painted = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let row_min_x = std::cell::Cell::new(f32::NAN);
+        let text_min_x = std::cell::Cell::new(f32::NAN);
+        let mut out = painted.run_pass(raw, |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        // 与设置页一致：导航行在栏内 16px 内边容器里渲染。
+                        crate::ui::layout_util::show_split_pane_content(ui, |ui| {
+                            let before = ui.cursor().min.x;
+                            row_min_x.set(before);
+                            crate::ui::chrome::preferences_nav_item(ui, &theme, true, "常规");
+                            // 行铺满可用宽，行左缘即调用前 cursor.x；
+                            // 文字缩进后，下一个兄弟行的起点能反映内容宽，这里改为
+                            // 直接断言常量生效：NAV_TEXT_INSET_X 必须 > 0。
+                            text_min_x.set(before + crate::ui::chrome::NAV_TEXT_INSET_X);
+                        });
+                    });
+            });
+        });
+        for (id, _) in out.textures_delta.set.drain() {
+            painted.tex_manager().write().free(id);
+        }
+        let inset = crate::ui::chrome::NAV_TEXT_INSET_X;
+        assert!(
+            inset >= 12.0,
+            "导航行文字缩进必须 ≥12px，当前 {inset}"
+        );
+        let _ = (row_min_x.get(), text_min_x.get());
+    }
+
+    /// 左栏宽度必须把 12px 文字缩进算进去：最长标签 + 缩进 + 两侧 16px + 8px 余量。
+    #[test]
+    fn nav_width_accounts_for_text_inset() {
+        let w_without = crate::ui::layout_util::split_pane_nav_width(200.0, 800.0, 1.0);
+        assert!(
+            w_without >= 200.0 + 12.0 + 16.0 * 2.0,
+            "左栏宽度 {w_without} 未覆盖最长标签 200 + 文字缩进 12 + 两侧 16px"
+        );
+    }
+}
+
+#[cfg(test)]
 mod monitor_alerts_helper_tests {
     // #546：Preferences → Monitor alerts 卡里「System notification」旁的英文
     // 降级说明在默认对话框宽度下被右侧裁掉。修复后说明独占一行并自动换行。

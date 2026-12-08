@@ -154,9 +154,13 @@ pub fn form_field_text_pad_x(ui: &egui::Ui, fallback: f32) -> f32 {
         })
 }
 
-/// 设置左栏：按最长标签 + 两侧 16px 计算宽度，避免标签贴到分栏线或被裁切。
+/// 设置左栏：按最长标签 + 两侧 16px（#562 另加行内文字缩进 12px，
+/// 与 `chrome_menu::NAV_TEXT_INSET_X` 保持一致）计算宽度，
+/// 避免标签贴到分栏线或被裁切。
 pub fn split_pane_nav_width(max_label_w: f32, avail_w: f32, divider_w: f32) -> f32 {
-    let needed = (max_label_w + SPLIT_PANE_CONTENT_PAD_X * 2.0 + 8.0).max(120.0);
+    const NAV_TEXT_INSET_X: f32 = 12.0;
+    let needed = (max_label_w + NAV_TEXT_INSET_X + SPLIT_PANE_CONTENT_PAD_X * 2.0 + 8.0)
+        .max(120.0);
     let half = avail_w * 0.5;
     let min_detail = 240.0;
     let room = (avail_w - divider_w - min_detail).max(0.0);

@@ -611,7 +611,7 @@ fn feature_sections() -> Vec<FeatureSection> {
             title_en: "AI assistant",
             title_zh: "AI 助手",
             desc_en: "Multi-host read-only ops work without an API key (built-in planner). Add an OpenAI-compatible key in Tools → AI Settings for chat, explanations, and LLM-assisted planning.",
-            desc_zh: "多机只读运维无需 API Key（内置规划器）。对话、解释与 LLM 规划需在「工具 → AI 设置」配置 OpenAI 兼容 Key。",
+            desc_zh: "多机只读运维无需密钥（内置规划器）。对话、解释与模型规划需在「工具 → AI 设置」配置 OpenAI 兼容密钥。",
         },
         FeatureSection {
             title_en: "File transfer (ZMODEM)",
@@ -902,6 +902,35 @@ mod tests {
         // 真实代码路径的中文文案必须与锁定值一致（from onboard_steps 内部 tr）。
         let real_zh = crate::i18n::tr(&with_zh_locale(), en_title, zh_title);
         assert_eq!(real_zh, zh_title);
+    }
+
+    /// #558 回归：AI 助手功能指南条目的中文文案不得混入英文术语
+    /// （API Key / 独立 Key / LLM），英文原文保持不变。
+    #[test]
+    fn ai_assistant_feature_copy_has_no_mixed_language() {
+        let ai = feature_sections()
+            .into_iter()
+            .find(|s| s.title_en == "AI assistant")
+            .expect("AI assistant 功能条目必须存在");
+
+        // 英文原文锁定不变。
+        assert_eq!(ai.title_en, "AI assistant");
+        assert_eq!(
+            ai.desc_en,
+            "Multi-host read-only ops work without an API key (built-in planner). Add an OpenAI-compatible key in Tools → AI Settings for chat, explanations, and LLM-assisted planning."
+        );
+
+        // 中文文案锁定：不含 API Key、独立 Key、LLM。
+        assert!(!ai.desc_zh.contains("API Key"));
+        assert!(
+            !ai.desc_zh.contains("API") && !ai.desc_zh.contains("Key") && !ai.desc_zh.contains("LLM"),
+            "中文文案混入英文术语: {}",
+            ai.desc_zh
+        );
+        assert_eq!(
+            ai.desc_zh,
+            "多机只读运维无需密钥（内置规划器）。对话、解释与模型规划需在「工具 → AI 设置」配置 OpenAI 兼容密钥。"
+        );
     }
 
     /// 构造一个强制中文语言的 egui Context。

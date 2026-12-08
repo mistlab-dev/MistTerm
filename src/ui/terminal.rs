@@ -479,8 +479,12 @@ pub struct TerminalView {
     /// 连接状态
     connected: bool,
     
-    /// 连接错误信息
+    /// 连接错误信息（已按写入时语言格式化，兼容旧读点）
     error_message: Option<String>,
+    /// #559 评审：连接错误的**原始**底层文案。展示路径永远按当前 UI 语言对
+    /// 原始错误重新映射，而不是对已格式化文本二次翻译（banner/handshake 类
+    /// 句子里没有可匹配的底层关键词，二次翻译会漏出英文整句）。
+    error_message_raw: Option<String>,
     /// 本次连接走 FIDO2 / sk：连接中显示触摸或系统 PIN 提示。
     connecting_fido2: bool,
     
@@ -1209,6 +1213,7 @@ impl TerminalView {
             last_resize_sent: None,
             connected: false,
             error_message: None,
+            error_message_raw: None,
             connecting_fido2: false,
             cols: 80,
             rows: 24,
@@ -2411,6 +2416,7 @@ impl TerminalView {
                 self.ssh_rx = Some(rx);
                 self.connected = false;
                 self.error_message = None;
+                self.error_message_raw = None;
                 self.pending_host_key_trust = None;
                 self.connecting_fido2 = auth_mode.is_fido2();
                 self.terminal = VtTerminal::new(self.cols as usize, self.rows as usize);
@@ -2442,6 +2448,8 @@ impl TerminalView {
                 );
                 self.connecting_fido2 = false;
                 self.pending_toast_error = Some(msg.clone());
+                self.error_message_raw =
+                    Some(format!("Failed to create session: {}", e));
                 self.error_message = Some(msg);
             }
         }
@@ -2502,6 +2510,7 @@ impl TerminalView {
         self.ssh_rx = Some(rx);
         self.connected = false;
         self.error_message = None;
+        self.error_message_raw = None;
         self.connecting_fido2 = false;
         self.terminal = VtTerminal::new(self.cols as usize, self.rows as usize);
         self.vt_visual_generation = self.vt_visual_generation.wrapping_add(1);
@@ -4121,6 +4130,8 @@ impl TerminalView {
                                             }
                                         }
                                         Err(e) => {
+                                            self.error_message_raw =
+                                                Some(format!("ZMODEM receive failed: {e}"));
                                             self.error_message = Some(crate::i18n::localize_backend_error(
                                                 self.ui_lang_last,
                                                 &format!("ZMODEM receive failed: {e}"),
@@ -4153,6 +4164,7 @@ impl TerminalView {
                                     vte_dirty = true;
                                 }
                                 if let Err(e) = self.start_rz_upload(path.as_path()) {
+                                    self.error_message_raw = Some(e.clone());
                                     self.error_message = Some(crate::i18n::localize_backend_error(
                                         self.ui_lang_last,
                                         &e,
@@ -4187,6 +4199,7 @@ impl TerminalView {
                                         path.display()
                                     );
                                     if let Err(e) = self.start_rz_upload(path.as_path()) {
+                                        self.error_message_raw = Some(e.clone());
                                         self.error_message =
                                             Some(crate::i18n::localize_backend_error(
                                                 self.ui_lang_last,
@@ -4348,6 +4361,8 @@ impl TerminalView {
                                             &format!("Failed to start shell: {}", e),
                                         );
                                         self.pending_toast_error = Some(msg.clone());
+                                        self.error_message_raw =
+                                            Some(format!("Failed to start shell: {}", e));
                                         self.error_message = Some(msg);
                                     }
                                 }
@@ -4367,6 +4382,8 @@ impl TerminalView {
                             self.pending_connect_audit = Some((false, host.clone()));
                         }
                         self.pending_toast_error = Some(msg.clone());
+                        // #559 评审：存原始底层错误，画卡时按当前语言重新映射。
+                        self.error_message_raw = Some(error.clone());
                         self.error_message = Some(msg.clone());
                         self.connected_at = None;
                         self.initial_prompt_painted = false;
@@ -5949,11 +5966,26 @@ impl TerminalView {
             RightDockSshGate::Ready
         } else if self.is_connecting() {
             RightDockSshGate::Connecting
-        } else if let Some(err) = self.error_message.clone() {
+        } else if let Some(err) = self.ssh_error_for_display() {
             RightDockSshGate::Failed(err)
         } else {
             RightDockSshGate::Disconnected
         }
+    }
+
+    /// #559：连接失败的错误卡文案必须跟随**当前** UI 语言。写入 `error_message`
+    /// 时的 `ui_lang_last` 快照可能已过时（首帧前到达的错误快照仍是默认英文），
+    /// 而终端每帧开头先按当前语言刷新快照、再画错误卡——此时两边语言一致，
+    /// 若只看已格式化文本就会把英文原文原样放行。因此展示一律取**原始**底层
+    /// 错误（`error_message_raw`）按当前语言重新映射；仅当原始错误不可得时
+    /// （如「已取消连接」等本地文案）才回退到已格式化文本。
+    fn ssh_error_for_display(&self) -> Option<String> {
+        let msg = self.error_message.as_deref()?;
+        let lang = crate::i18n::current_language();
+        if let Some(raw) = self.error_message_raw.as_deref() {
+            return Some(format_ssh_connect_error(lang, raw));
+        }
+        Some(msg.to_string())
     }
 
     /// 还没连上时，黑屏中央写清正在连接或失败原因，并提供可操作按钮。
@@ -5962,7 +5994,7 @@ impl TerminalView {
             return;
         }
         let is_connecting = self.is_connecting();
-        let err = self.error_message.clone();
+        let err = self.ssh_error_for_display();
         if !is_connecting && err.is_none() {
             return;
         }
@@ -6158,9 +6190,9 @@ impl TerminalView {
             return None;
         }
         let host_line = self.connection_server_text();
-        let (state_line, state_color) = if let Some(err) = self.error_message.as_deref() {
+        let (state_line, state_color) = if let Some(err) = self.ssh_error_for_display() {
             (
-                truncate_connection_status(err, 36),
+                truncate_connection_status(&err, 36),
                 theme.red_color(),
             )
         } else if self.connected {
@@ -6367,6 +6399,7 @@ impl TerminalView {
         self.vt_visual_generation = self.vt_visual_generation.wrapping_add(1);
         self.visual_layout_cache = None;
         self.error_message = None;
+        self.error_message_raw = None;
         self.pending_host_key_trust = None;
         self.connecting_fido2 = false;
         self.transfer_progress = None;
@@ -6427,6 +6460,7 @@ impl TerminalView {
         self.ssh_rx = None;
         self.session_id = None;
         self.error_message = None;
+        self.error_message_raw = None;
         self.pending_host_key_trust = None;
         self.connecting_fido2 = false;
         self.transfer_progress = None;
@@ -6803,6 +6837,7 @@ impl TerminalView {
         };
         crate::ssh::replace_host_key(&host, port, &fingerprint)?;
         self.error_message = None;
+        self.error_message_raw = None;
         self.pending_toast_error = None;
         Ok(())
     }
@@ -8279,6 +8314,97 @@ mod disconnect_banner_tests {
         view.append_offline_bytes(b"x");
         view.flush_disconnect_input_toast(&ctx);
         assert!(view.take_pending_toast_info().is_some());
+    }
+
+    /// #559 回归：连接错误卡的展示文案必须跟随**当前** UI 语言，而不是
+    /// 写入 `error_message` 时可能陈旧的 `ui_lang_last` 快照（首帧前到达的
+    /// 错误在中文 UI 下曾永久显示英文）。
+    #[test]
+    fn ssh_error_display_refollows_current_language() {
+        let _lang_guard = crate::i18n::test_language_lock();
+        let mut view = TerminalView::new();
+        // 模拟首帧前到达的错误：快照仍是默认英文。
+        assert_eq!(view.ui_lang_last, UiLanguage::default());
+        view.error_message_raw =
+            Some("Could not resolve hostname: bad.host".into());
+        view.error_message = Some(
+            format_ssh_connect_error(UiLanguage::En, "Could not resolve hostname: bad.host").into(),
+        );
+
+        // 进程语言已是中文（设置对话框切换后）但终端尚未走过 show() 刷新快照。
+        crate::i18n::set_process_language(UiLanguage::Zh);
+        let shown = view.ssh_error_for_display().expect("error text present");
+        assert!(shown.contains("无法解析"), "中文 UI 应显示中文错误: {shown}");
+
+        // 英文环境不受影响。
+        crate::i18n::set_process_language(UiLanguage::En);
+        let shown = view.ssh_error_for_display().unwrap();
+        assert!(shown.to_lowercase().contains("resolve"), "英文 UI 保持英文: {shown}");
+
+        crate::i18n::set_process_language(UiLanguage::En);
+    }
+
+    /// #559 评审回归：真实画卡路径是「每帧开头先按当前语言刷新
+    /// `ui_lang_last`，再画错误卡」。此时快照与当前语言已一致，旧实现
+    /// 会把已格式化的英文主提示原样放行——尤其 banner/handshake 类句子
+    /// 没有可匹配的底层关键词，二次翻译对不上中文锁定稿。存原始底层
+    /// 错误后，即使快照一致也必须按当前语言重排为中文。
+    #[test]
+    fn ssh_error_display_remaps_raw_even_when_snapshot_matches() {
+        let _lang_guard = crate::i18n::test_language_lock();
+        let mut view = TerminalView::new();
+        let raw = "SSH handshake failed: [Session(-13)] Failed getting banner";
+        view.error_message_raw = Some(raw.into());
+        // 已格式化英文主提示：无底层关键词，二次翻译不会命中中文。
+        view.error_message = Some(
+            format_ssh_connect_error(UiLanguage::En, raw).into(),
+        );
+        // 模拟真实画卡帧：快照先被刷成当前语言，再取展示文案。
+        view.ui_lang_last = UiLanguage::Zh;
+        crate::i18n::set_process_language(UiLanguage::Zh);
+        let shown = view.ssh_error_for_display().expect("error text present");
+        assert!(
+            shown.contains("连不上这台服务器"),
+            "快照一致时仍须按原始错误映射到中文锁定稿: {shown}"
+        );
+        assert!(!shown.contains("Could not talk"), "不得漏出英文整句: {shown}");
+
+        // 同一函数里其它已有中文翻译的连接失败（网络不可达 / 主机密钥变化）。
+        crate::i18n::set_process_language(UiLanguage::Zh);
+        view.error_message_raw =
+            Some("TCP connect failed: No route to host (os error 113)".into());
+        view.error_message =
+            Some(format_ssh_connect_error(UiLanguage::En, view.error_message_raw.as_deref().unwrap()));
+        let shown = view.ssh_error_for_display().unwrap();
+        assert!(shown.contains("网络不可达"), "网络不可达须映射中文: {shown}");
+
+        let raw_hkc = "HOST_KEY_CHANGED|127.0.0.1|2222|SHA256:old|SHA256:newfp";
+        view.error_message_raw = Some(raw_hkc.into());
+        view.error_message = Some(format_ssh_connect_error(UiLanguage::En, raw_hkc));
+        let shown = view.ssh_error_for_display().unwrap();
+        assert!(shown.contains("密钥变了"), "主机密钥变化须映射中文: {shown}");
+        assert!(shown.contains("SHA256:newfp"), "指纹须保留: {shown}");
+
+        // 英文界面维持英文。
+        crate::i18n::set_process_language(UiLanguage::En);
+        let shown = view.ssh_error_for_display().unwrap();
+        assert!(
+            shown.to_lowercase().contains("key changed"),
+            "英文界面维持英文: {shown}"
+        );
+        crate::i18n::set_process_language(UiLanguage::En);
+    }
+
+    /// 仅当原始底层错误不可得时（如「已取消连接」等本地文案）才原样返回。
+    #[test]
+    fn ssh_error_display_falls_back_when_raw_missing() {
+        let _lang_guard = crate::i18n::test_language_lock();
+        let mut view = TerminalView::new();
+        view.error_message = Some("已取消连接".into());
+        view.ui_lang_last = UiLanguage::Zh;
+        crate::i18n::set_process_language(UiLanguage::Zh);
+        assert_eq!(view.ssh_error_for_display().as_deref(), Some("已取消连接"));
+        crate::i18n::set_process_language(UiLanguage::En);
     }
 }
 
