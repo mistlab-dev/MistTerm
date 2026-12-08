@@ -72,6 +72,15 @@ fn locale_id() -> egui::Id {
 /// 进程级语言镜像(0=En, 1=Zh)。供无 `egui::Context` 的后台线程/写日志等场景读取。
 static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(0);
 
+/// 测试专用：语言是进程级全局，多个测试并行翻转同一镜像会互相踩。
+/// 语言敏感的测试持锁把「改语言 → 断言」整段串行化。运行时路径不用它。
+#[cfg(test)]
+pub fn test_language_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 无 egui Context 时同步进程级语言(启动加载 settings / 后台写日志)。
 pub fn set_process_language(lang: UiLanguage) {
     CURRENT_LANGUAGE.store(
