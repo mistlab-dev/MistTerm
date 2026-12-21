@@ -317,7 +317,9 @@ fn onboard_steps(ctx: &egui::Context, status: OnboardingStatus) -> Vec<OnboardSt
             optional: true,
         },
         OnboardStep {
-            title: crate::i18n::tr(ctx, "Log in to your team (optional)", "登录团队（可选）").to_string(),
+            // #566：标题去掉「（可选）」——右边的状态标记在未完成时已经显示
+            // 「可选」/「Optional」，标题里再带一次就重复了。状态标记保持不变。
+            title: crate::i18n::tr(ctx, "Log in to your team", "登录团队").to_string(),
             detail: crate::i18n::tr(
                 ctx,
                 "Team → Sign In & Account: sync sessions and enable command audit / policy. Skip this for local-only use.",
@@ -938,6 +940,42 @@ mod tests {
         let ctx = egui::Context::default();
         crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::Zh);
         ctx
+    }
+
+    /// #566 回归：新人上手第 3 步标题去掉「（可选）」——右边的状态标记
+    /// 在未完成时已显示「可选」/「Optional」，标题里再带一次就重复。
+    /// 状态标记逻辑不变（未完成=可选，完成=已完成）。
+    #[test]
+    fn onboard_team_login_step_title_has_no_optional_suffix() {
+        // 英文标题锁定：不带 (optional) 后缀。
+        let ctx = egui::Context::default();
+        let step = onboard_steps(&ctx, OnboardingStatus::default())
+            .into_iter()
+            .nth(2)
+            .expect("新人上手第 3 步必须存在");
+        assert_eq!(step.title, "Log in to your team");
+        assert!(step.optional, "第 3 步仍是可选步骤，状态标记不消失");
+
+        // 中文标题锁定：不带「（可选）」后缀。
+        let zh_ctx = with_zh_locale();
+        let zh_step = onboard_steps(&zh_ctx, OnboardingStatus::default())
+            .into_iter()
+            .nth(2)
+            .expect("新人上手第 3 步必须存在");
+        assert_eq!(zh_step.title, "登录团队");
+        assert!(zh_step.optional);
+
+        // 全部步骤的标题里都不应再含「（可选）」/「(optional)」（可选性只靠状态标记）。
+        for s in onboard_steps(&zh_ctx, OnboardingStatus::default()) {
+            assert!(!s.title.contains("可选"), "标题不得含「可选」: {}", s.title);
+        }
+        for s in onboard_steps(&ctx, OnboardingStatus::default()) {
+            assert!(
+                !s.title.contains("optional"),
+                "标题不得含 optional: {}",
+                s.title
+            );
+        }
     }
 
     /// #550 回归：命令面板快捷键长行（中/英）在默认对话框宽度内必须能
