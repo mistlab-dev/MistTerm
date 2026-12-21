@@ -2806,18 +2806,27 @@ fn live_cmd_pattern_error(ctx: &egui::Context, pattern: &str, match_type: &str) 
 }
 
 fn link_rule_list_label(ctx: &egui::Context, rule: &DisplayLinkRule) -> String {
+    // #565：列表行统一为「优先级  类别  名称」，不再单独显示「点击动作」——
+    // 内置规则的标题本身就描述了动作（如「在浏览器打开链接」），两段并排
+    // 意思重复。动作仍在右侧编辑区的「点击动作」下拉里完整显示。
     let (title, _) = crate::i18n::builtin_rules::builtin_copy(ctx, &rule.id, "");
-    let primary = if title != rule.id && !title.is_empty() {
+    let name = if title != rule.id && !title.is_empty() {
+        // 内置规则：名称 = 内置标题（文字不改）。
         truncate_chars(&title, 36)
     } else {
-        truncate_chars(&rule.pattern, 36)
+        // 个人规则：名称 =「点击动作 · 匹配内容（截断）」，仍能看出点击后做什么。
+        let action = link_action_label(ctx, &rule.action);
+        format!(
+            "{} · {}",
+            action,
+            truncate_chars(&rule.pattern, 36)
+        )
     };
     format!(
-        "{:>3}  {} {}  {}",
+        "{:>3}  {}  {}",
         rule.priority,
         link_category_label(ctx, &rule.category),
-        link_action_label(ctx, &rule.action),
-        primary
+        name
     )
 }
 
@@ -3397,7 +3406,9 @@ fn paint_cmd_match_action_row(
 mod tests {
     use super::{
         apply_simple_mode_preference, keywords_to_pattern, pattern_to_keywords, truncate_chars,
+        link_rule_list_label,
     };
+    use crate::modules::display_link::DisplayLinkRule;
 
     #[test]
     fn keywords_round_trip_single_and_multi() {
@@ -3637,5 +3648,116 @@ mod tests {
             .find("let list_w = content_w * 0.44;")
             .expect("可点击链接列表占比必须 ≥ 0.44");
         let _ = occurrence;
+    }
+
+    fn link_rule(id: &str, pattern: &str, category: &str, action: &str, priority: u8) -> DisplayLinkRule {
+        DisplayLinkRule {
+            id: id.to_string(),
+            pattern: pattern.to_string(),
+            category: category.to_string(),
+            action: action.to_string(),
+            enabled: true,
+            priority,
+            pattern_error: None,
+        }
+    }
+
+    /// #565：内置规则列表行 =「优先级  类别  内置标题」，不再单独显示
+    /// 「点击动作」（动作和标题意思重复）。中英文锁定文案逐条断言。
+    #[test]
+    fn link_rule_list_builtin_rows_show_title_without_action() {
+        let ctx = egui::Context::default();
+        // link_rule_list_label 只读 ctx 语言，不需要字体。
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::Zh);
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-URL-001", r"^https?://", "url", "browser-open", 10)
+            ),
+            " 10  URL  在浏览器打开链接",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-ERR-001", r"\berrno", "errno", "runbook-recall", 20)
+            ),
+            " 20  错误码  打开错误路径说明",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-IPV4-001", "ipv4", "ip", "copy-or-connect", 30)
+            ),
+            " 30  IP  IPv4 地址",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-PATH-001", "path", "path", "sftp-open", 40)
+            ),
+            " 40  路径  本地路径",
+        );
+
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::En);
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-URL-001", r"^https?://", "url", "browser-open", 10)
+            ),
+            " 10  URL  Open link in browser",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-ERR-001", r"\berrno", "errno", "runbook-recall", 20)
+            ),
+            " 20  Error code  Open error-path help",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-IPV4-001", "ipv4", "ip", "copy-or-connect", 30)
+            ),
+            " 30  IP  IPv4 address",
+        );
+        assert_eq!(
+            link_rule_list_label(
+                &ctx,
+                &link_rule("DL-PATH-001", "path", "path", "sftp-open", 40)
+            ),
+            " 40  Path  Local path",
+        );
+    }
+
+    /// #565：个人规则（无内置标题）列表行 =「优先级  类别  点击动作 · 匹配内容」，
+    /// 截断沿用 36 字符。
+    #[test]
+    fn link_rule_list_personal_row_shows_action_and_pattern() {
+        let ctx = egui::Context::default();
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::Zh);
+        let mut personal = link_rule(
+            "DL-USER-abcdef01",
+            r"^https?://example\.com/some/very/long/pattern/beyond",
+            "url",
+            "browser-open",
+            50,
+        );
+        assert_eq!(
+            link_rule_list_label(&ctx, &personal),
+            " 50  URL  在浏览器打开 · ^https?://example\\.com/some/very/lo…",
+        );
+        // 短匹配内容不截断。
+        personal.pattern = "^example".to_string();
+        assert_eq!(
+            link_rule_list_label(&ctx, &personal),
+            " 50  URL  在浏览器打开 · ^example",
+        );
+
+        crate::i18n::set_language(&ctx, crate::i18n::UiLanguage::En);
+        personal.pattern = "^example".to_string();
+        assert_eq!(
+            link_rule_list_label(&ctx, &personal),
+            " 50  URL  Open in browser · ^example",
+        );
     }
 }
