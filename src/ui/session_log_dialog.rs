@@ -169,9 +169,11 @@ impl SessionLogDialog {
         let line_h = theme.font_size_small() + 4.0;
         let log_h = ((display_for_view.lines().count().max(1) as f32) * line_h + 16.0)
             .clamp(120.0, (sh * 0.55).clamp(200.0, 460.0));
+        // #564：页脚说明独占一行后页脚多占约一行高度，窗口余量相应加大，
+        // 保证日志区、说明和按钮行都完整显示、不出现裁切。
         let modal_size = egui::vec2(
             (sw * 0.52).clamp(520.0, 860.0),
-            (log_h + 250.0).clamp(320.0, 700.0).min(sh * 0.85),
+            (log_h + 300.0).clamp(360.0, 700.0).min(sh * 0.85),
         );
         let default_pos = egui::pos2(
             r.min.x + (sw - modal_size.x) * 0.5,
@@ -292,31 +294,30 @@ impl SessionLogDialog {
                                 );
                             });
                     });
-                    ui.add_space(theme.spacing_md());
+                    // #564：页脚说明单独占一行、宽度用满内容区正常换行，
+                    // 不再和右侧按钮挤同一行被盖住；按钮行放到说明下一行靠右。
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(content_w, ui.spacing().interact_size.y),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(content_w);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(crate::i18n::tr(
+                                        ctx,
+                                        "Locally recorded terminal output (not live). Color codes are stripped; the raw log file is below—use the buttons to open it.",
+                                        "本地录制的终端输出（非实时）。已去除颜色控制符；完整原始内容见日志文件，可用下方按钮打开。",
+                                    ))
+                                    .size(theme.font_size_panel_title())
+                                    .color(theme.text_secondary()),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.add_space(theme.spacing_sm());
                     ui.horizontal(|ui| {
                         ui.set_width(content_w);
-                        let btn_reserve = theme.size_modal_footer_btn_min_w_secondary() * 2.0
-                            + ui.spacing().item_spacing.x * 2.0;
-                        let caption_w = (content_w - btn_reserve).max(80.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(caption_w, ui.spacing().interact_size.y),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_max_width(caption_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(crate::i18n::tr(
-                                            ctx,
-                                            "Locally recorded terminal output (not live). Color codes are stripped; the raw log file is below—use the buttons to open it.",
-                                            "本地录制的终端输出（非实时）。已去除颜色控制符；完整原始内容见日志文件，可用下方按钮打开。",
-                                        ))
-                                        .size(theme.font_size_panel_title())
-                                        .color(theme.text_secondary()),
-                                    )
-                                    .wrap(),
-                                );
-                            },
-                        );
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
