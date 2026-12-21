@@ -1923,7 +1923,17 @@ impl MistTermApp {
                         crate::i18n::UiLanguage::En => option.as_label_en(),
                     };
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut mode, option, label);
+                        // #562：裸单选控件在「暗夜」现代主题下未选中项没有圆环像素
+                        // （inactive.bg_stroke = NONE），「声音」「仅面板内」看起来像
+                        // 普通文字。#451 给「关于与更新」渠道用的 `form_radio` 只在
+                        // 调用内覆盖描边、不改全局主题，这里复用同一套写法：选中项仍是
+                        // 实心圆点，未选中项补可见空心圆环。
+                        if crate::ui::chrome::form_radio(ui, theme, mode == option, label)
+                            .clicked()
+                            && mode != option
+                        {
+                            mode = option;
+                        }
                     });
                     // 降级说明放在对应选项下方独立一行：放在单选旁会被水平行
                     // 裁掉（#546，英文长句在默认对话框宽度下显示不全）。
@@ -2414,6 +2424,167 @@ mod monitor_alerts_helper_tests {
             rect.height() >= theme.font_size_small() * 1.2,
             "辅助说明至少要占一行行高，高度 {} 异常",
             rect.height()
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod monitor_alert_radio_ring_tests {
+    // #562：偏好设置 → 监控告警的「通知方式」三项必须都用 chrome::form_radio，
+    // 与 #451「关于与更新」渠道单选一致：选中项实心圆点，未选中项有可见空心圆环。
+    // 裸单选控件在「暗夜」现代主题（inactive.bg_stroke = NONE）下未选中项没有任何
+    // 圆环像素，「声音」「仅面板内」看起来像普通文字。
+
+    fn raw_input(w: f32, h: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w, h),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// 用真实主题管理器把「暗夜」样式写进 Context —— 正是这条样式把
+    /// `inactive.bg_stroke` 清零，测试才有区分力。
+    fn themed_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::default());
+        let mut tm = crate::ui::theme::ThemeManager::new();
+        assert_eq!(tm.current_theme_name(), "暗夜");
+        assert!(
+            tm.current_theme().uses_modern_palette(),
+            "默认主题必须是会清零 inactive.bg_stroke 的现代调色板"
+        );
+        tm.apply_theme(&ctx);
+        let mut out = ctx.run_pass(raw_input(320.0, 400.0), |_| {});
+        out.textures_delta.clear();
+        ctx
+    }
+
+    fn flatten<'a>(shapes: &'a [egui::Shape], out: &mut Vec<&'a egui::Shape>) {
+        for s in shapes {
+            match s {
+                egui::Shape::Vec(inner) => flatten(inner, out),
+                other => out.push(other),
+            }
+        }
+    }
+
+    /// (可见圆环数, 实心圆点数, 绘制处 inactive 描边)：圆环 = 描边宽度 >= 1
+    /// 且颜色不透明；实心圆点 = 有填充且明显小于圆环的小圆。
+    fn ring_and_dot_counts(
+        ctx: &egui::Context,
+        paint: impl FnMut(&mut egui::Ui),
+    ) -> (usize, usize, egui::Stroke) {
+        let mut paint = paint;
+        let stroke_seen = std::cell::Cell::new(egui::Stroke::NONE);
+        let mut out = ctx.run_pass(raw_input(320.0, 400.0), |pctx| {
+            pctx.root_ui(|ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        stroke_seen.set(ui.style().visuals.widgets.inactive.bg_stroke);
+                        paint(ui);
+                    });
+            });
+        });
+        out.textures_delta.clear();
+        let shapes = std::mem::take(&mut out.shapes);
+        let mut flat = Vec::new();
+        for clipped in &shapes {
+            flatten(std::slice::from_ref(&clipped.shape), &mut flat);
+        }
+        let mut rings = 0;
+        let mut dots = 0;
+        for s in flat {
+            if let egui::Shape::Circle(c) = s {
+                let visible_stroke = c.stroke.width >= 1.0 && c.stroke.color.a() > 0;
+                if visible_stroke && c.radius >= 5.0 {
+                    rings += 1;
+                } else if c.fill.a() > 0 && c.radius < 5.0 {
+                    dots += 1;
+                }
+            }
+        }
+        (rings, dots, stroke_seen.get())
+    }
+
+    /// 修复后的写法（form_radio）在暗夜主题下必须画出 3 个可见圆环
+    /// （含选中项）+ 1 个实心圆点（选中项）。
+    #[test]
+    fn form_radio_paints_visible_rings_for_unselected_notify_modes() {
+        let ctx = themed_ctx();
+        let theme = crate::ui::theme::Theme::dark();
+        let (rings, dots, _) = ring_and_dot_counts(&ctx, |ui| {
+            for (i, label) in ["系统通知", "声音", "仅面板内"].iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let _ = crate::ui::chrome::form_radio(ui, &theme, i == 0, *label);
+                });
+            }
+        });
+        assert_eq!(
+            rings, 3,
+            "三项都必须有可见单选圆环（未选中两项也是空心圆），实际 {rings}"
+        );
+        assert_eq!(dots, 1, "只有选中项画实心圆点，实际 {dots}");
+    }
+
+    /// 对照组：同一暗夜主题下裸单选控件的未选中项没有可见圆环——
+    /// 说明上面的断言确实锁在 #562 的成因上（如果有人把控件改回裸单选，
+    /// 就只剩 1 个实心圆点、0 个可见圆环）。顺带确认主题仍会清零描边。
+    #[test]
+    fn bare_radio_on_night_theme_has_no_visible_ring() {
+        let ctx = themed_ctx();
+        let (rings, dots, inactive) = ring_and_dot_counts(&ctx, |ui| {
+            for (i, label) in ["系统通知", "声音", "仅面板内"].iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let _ = ui.radio(i == 0, *label);
+                });
+            }
+        });
+        assert_eq!(
+            inactive,
+            egui::Stroke::NONE,
+            "「暗夜」主题必须把 inactive.bg_stroke 清零，这是 #562 的成因"
+        );
+        assert_eq!(
+            rings, 0,
+            "裸单选在暗夜主题下没有任何可见圆环（实际 {rings}），未选中项看不出可点选"
+        );
+        assert_eq!(dots, 1, "选中项实心圆点仍在（{dots}）");
+    }
+
+    /// 源码回归：监控告警「通知方式」三项必须走 chrome::form_radio，
+    /// 且该区段不再出现裸单选调用（否则未选中项又变回普通文字）。
+    #[test]
+    fn monitor_alert_notify_modes_use_shared_form_radio() {
+        let src = include_str!("preferences_dialog.rs");
+        let section = src
+            .split("fn preferences_section_monitor_alert(")
+            .nth(1)
+            .expect("监控告警区段必须存在");
+        let body = &section[..section
+            .find("fn preferences_section_modules(")
+            .unwrap_or(section.len())];
+        assert!(
+            body.contains("crate::ui::chrome::form_radio("),
+            "通知方式三项必须复用 #451 的 form_radio（未选中项才有空心圆环）"
+        );
+        assert!(
+            !body.contains("radio_value"),
+            "监控告警区段不得再用裸 radio_value（暗夜主题下未选中项没有圆环）"
+        );
+        // 三项仍可点选切换：点击后写回 notify_mode。
+        assert!(
+            body.contains("mode = option"),
+            "点击其它选项必须切换通知方式"
+        );
+        // 选项集合与文案不变（#562 明确不改中英文案与语义）。
+        assert!(
+            body.contains("crate::core::AlertNotifyMode::ALL"),
+            "仍遍历全部三档通知方式"
         );
     }
 }
