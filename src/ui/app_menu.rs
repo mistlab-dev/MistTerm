@@ -1,5 +1,19 @@
 use super::*;
 
+/// 顶栏一级菜单按钮的唯一入口。
+///
+/// 命中框和文字都从同一个 egui 控件 rect 派生：`hit = response.rect`，文字左右各内缩
+/// `spacing.button_padding.x`，没人再算第二份热区。相邻项不重叠、左右 padding 对称
+/// 由下面的 `#[cfg(test)]` 在 headless 帧里断言（ppp 1.0/1.5/2.0 各跑一遍，
+/// 与平台、缩放、显示器都无关），所以这类问题应该由 CI 拦，不靠截图量像素。
+fn menu_bar_button<R>(
+    ui: &mut egui::Ui,
+    label: egui::RichText,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.menu_button(label, add_contents)
+}
+
 impl MistTermApp {
     pub(crate) fn show_application_menu_bar(
         &mut self,
@@ -19,7 +33,7 @@ impl MistTermApp {
         let ssh_import_enabled = self.ssh_config_path.exists();
         let l = crate::i18n::menu::labels(crate::i18n::language(ctx));
 
-        ui.menu_button(label(l.terminal_menu), |ui| {
+        menu_bar_button(ui, label(l.terminal_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button_accel(ui, theme, l.new_session, "n").clicked() {
                 self.dialog_flags.new_session = true;
@@ -135,7 +149,7 @@ impl MistTermApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
-        ui.menu_button(label(l.edit_menu), |ui| {
+        menu_bar_button(ui, label(l.edit_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             let copy_accel = crate::platform::terminal_copy_accel();
             if crate::ui::chrome::popup_menu_button_shortcut(ui, theme, l.copy, Some(&copy_accel))
@@ -175,7 +189,7 @@ impl MistTermApp {
                 self.dialog_flags.ai_settings = true;
             }
         });
-        ui.menu_button(label(l.view_menu), |ui| {
+        menu_bar_button(ui, label(l.view_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(
                 ui,
@@ -275,7 +289,7 @@ impl MistTermApp {
             });
         });
         // 工具四段（#198）：片段与发送 / 历史 / 规则 / 账号与数据；偏好不进工具。
-        ui.menu_button(label(l.tools_menu), |ui| {
+        menu_bar_button(ui, label(l.tools_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             // 1. 片段与发送
             if crate::ui::chrome::popup_menu_button(ui, theme, l.fragment_library).clicked() {
@@ -324,7 +338,7 @@ impl MistTermApp {
                 self.menu_open_session_log_browser(ctx);
             }
         });
-        ui.menu_button(label(l.team_menu), |ui| {
+        menu_bar_button(ui, label(l.team_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(ui, theme, l.team_sign_in).clicked() {
                 self.open_preferences_team_sync(ctx);
@@ -340,7 +354,7 @@ impl MistTermApp {
                 ui.close();
             }
         });
-        ui.menu_button(label(l.help_menu), |ui| {
+        menu_bar_button(ui, label(l.help_menu), |ui| {
             crate::ui::chrome::apply_menu_popup_style(ui, theme);
             if crate::ui::chrome::popup_menu_button(
                 ui,
@@ -473,5 +487,169 @@ impl MistTermApp {
                 self.dialog_flags.about = true;
             }
         });
+    }
+}
+
+/// 顶栏菜单命中区的回归测试：在 headless 帧里跑，不需要 GPU、显示器或真机。
+///
+/// 判据是「布局结果本身就是命中区」，所以断言只看几何关系，不看像素截图：
+/// 1. 每项命中框宽 = 文字宽 + 左右各一个 `button_padding`（对称，没人在外层叠偏移）；
+/// 2. 相邻项命中框不重叠（重叠才会「点 A 弹 B」）；
+/// 3. 以上在 ppp = 1.0 / 1.25 / 1.5 / 2.0 都成立，且逻辑点坐标不随缩放漂移；
+/// 4. 点任一项的文字中心，只有这一项被判定为 clicked。
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TITLES: [&str; 6] = ["Terminal", "Edit", "View", "Tools", "Team", "Help"];
+    const LABEL_PX: f32 = 13.0;
+
+    fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// 渲染跟线上同款的一排顶栏菜单，返回（命中框、文字宽、clicked、水平 padding）。
+    fn menu_frame(
+        ctx: &egui::Context,
+        raw: egui::RawInput,
+    ) -> (Vec<egui::Rect>, Vec<f32>, Vec<bool>, f32) {
+        let mut rects = Vec::new();
+        let mut text_w = Vec::new();
+        let mut clicked = Vec::new();
+        let mut pad_x = 0.0;
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("menu-bar-hit-test"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(640.0);
+                    egui::menu::MenuBar::new().ui(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        pad_x = ui.spacing().button_padding.x;
+                        for title in TITLES {
+                            let item =
+                                menu_bar_button(ui, egui::RichText::new(title).size(LABEL_PX), |_ui| {});
+                            rects.push(item.response.rect);
+                            clicked.push(item.response.clicked());
+                            text_w.push(ui.ctx().fonts_mut(|f| {
+                                f.layout_no_wrap(
+                                    title.to_owned(),
+                                    egui::FontId::proportional(LABEL_PX),
+                                    egui::Color32::WHITE,
+                                )
+                                .size()
+                                .x
+                            }));
+                        }
+                    });
+                });
+        });
+        out.textures_delta.clear();
+        (rects, text_w, clicked, pad_x)
+    }
+
+    #[test]
+    fn top_menu_hit_rects_are_symmetric_and_non_overlapping() {
+        let mut baseline: Option<Vec<egui::Rect>> = None;
+        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            // 首帧让字体与 style 就绪，第二帧量几何。
+            let _ = menu_frame(&ctx, raw_input(vec![]));
+            let (rects, text_w, _clicked, pad_x) = menu_frame(&ctx, raw_input(vec![]));
+            assert_eq!(rects.len(), TITLES.len(), "ppp={ppp} 菜单项数量不对");
+            assert!(pad_x > 0.0, "ppp={ppp} button_padding 异常: {pad_x}");
+
+            for i in 0..rects.len() {
+                let hit = rects[i];
+                let want_w = text_w[i] + pad_x * 2.0;
+                assert!(
+                    (hit.width() - want_w).abs() <= 1.0,
+                    "ppp={ppp} 「{}」命中框宽 {:.2} ≠ 文字宽 {:.2} + 2×pad {:.2}：左右不对称或叠加了额外偏移",
+                    TITLES[i],
+                    hit.width(),
+                    text_w[i],
+                    pad_x
+                );
+                assert!(hit.height() > 0.0, "ppp={ppp} 「{}」命中框高度为 0", TITLES[i]);
+            }
+
+            for i in 1..rects.len() {
+                assert!(
+                    rects[i - 1].max.x <= rects[i].min.x + 0.01,
+                    "ppp={ppp} 「{}」与「{}」命中框重叠（{:.2} > {:.2}），会出现点 A 弹 B",
+                    TITLES[i - 1],
+                    TITLES[i],
+                    rects[i - 1].max.x,
+                    rects[i].min.x
+                );
+            }
+
+            match &baseline {
+                Some(base) => {
+                    for i in 0..rects.len() {
+                        assert!(
+                            (rects[i].left() - base[i].left()).abs() <= 0.5,
+                            "ppp={ppp} 「{}」命中框 x={:.2}，ppp=1.0 时是 {:.2}：命中判定不该随缩放漂移",
+                            TITLES[i],
+                            rects[i].left(),
+                            base[i].left()
+                        );
+                    }
+                }
+                None => baseline = Some(rects),
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_a_menu_text_center_hits_only_that_item() {
+        for target in 0..TITLES.len() {
+            // 每轮一个新 ctx，避免上一轮的弹出菜单状态干扰。
+            let ctx = egui::Context::default();
+            let _ = menu_frame(&ctx, raw_input(vec![]));
+            let (rects, _w, _c, _p) = menu_frame(&ctx, raw_input(vec![]));
+            let pos = rects[target].center();
+
+            let _ = menu_frame(&ctx, raw_input(vec![egui::Event::PointerMoved(pos)]));
+            let _ = menu_frame(
+                &ctx,
+                raw_input(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }]),
+            );
+            let (_r, _w2, clicked, _p2) = menu_frame(
+                &ctx,
+                raw_input(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }]),
+            );
+
+            let hit: Vec<usize> = clicked
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| **c)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(
+                hit,
+                vec![target],
+                "点「{}」文字中心，判定 clicked 的是 {:?}",
+                TITLES[target],
+                hit
+            );
+        }
     }
 }
