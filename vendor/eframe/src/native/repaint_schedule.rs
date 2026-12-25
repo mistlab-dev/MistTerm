@@ -277,6 +277,30 @@ pub fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
     when.max(visible_redraw_deadline(now))
 }
 
+/// Merge a newly scheduled `RepaintAt` instant with any existing scheduled
+/// instant for the same window, ignoring stale instants at or before
+/// `last_presented_at`.
+///
+/// A `request_redraw()` issued earlier in the same iteration or a
+/// `UserEvent::RequestRepaint` queued before the frame started painting can
+/// carry an instant `<= last_presented_at`. Merging that stale instant via
+/// `min()` would swallow the app's real long delay (e.g. 265ms cursor blink or
+/// 5s idle self-heal) and lock the loop into a permanent 16ms repaint cycle.
+pub fn merge_repaint_at(
+    existing: Option<Instant>,
+    incoming: Instant,
+    last_presented_at: Option<Instant>,
+) -> Option<Instant> {
+    let existing = existing.filter(|t| last_presented_at.is_none_or(|p| *t > p));
+    let incoming = Some(incoming).filter(|t| last_presented_at.is_none_or(|p| *t > p));
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub fn control_flow_from_next_wake(next: Option<Instant>) -> ControlFlow {
     match next {
         Some(t) => ControlFlow::WaitUntil(t),
@@ -578,5 +602,53 @@ mod tests {
         );
         assert!(!wake.request_redraw);
         assert!(!wake.present_full);
+    }
+
+    #[test]
+    fn merge_repaint_at_ignores_stale_due_instant_after_present() {
+        let base = Instant::now();
+        let due_before_redraw = base;
+        let presented_at = base + Duration::from_millis(1);
+        let next_idle = presented_at + Duration::from_secs(5);
+        assert_eq!(
+            merge_repaint_at(Some(due_before_redraw), next_idle, Some(presented_at)),
+            Some(next_idle)
+        );
+        // Even an instant equal to presented_at is stale and must not swallow next_idle.
+        assert_eq!(
+            merge_repaint_at(Some(presented_at), next_idle, Some(presented_at)),
+            Some(next_idle)
+        );
+    }
+
+    #[test]
+    fn merge_repaint_at_ignores_stale_incoming_user_event_before_present() {
+        let base = Instant::now();
+        let stale_user_event = base;
+        let presented_at = base + Duration::from_millis(1);
+        let existing_idle = presented_at + Duration::from_secs(5);
+        assert_eq!(
+            merge_repaint_at(Some(existing_idle), stale_user_event, Some(presented_at)),
+            Some(existing_idle)
+        );
+        assert_eq!(
+            merge_repaint_at(None, stale_user_event, Some(presented_at)),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_repaint_at_keeps_earlier_future_request() {
+        let presented_at = Instant::now();
+        let idle = presented_at + Duration::from_secs(5);
+        let cursor = presented_at + Duration::from_millis(265);
+        assert_eq!(
+            merge_repaint_at(Some(idle), cursor, Some(presented_at)),
+            Some(cursor)
+        );
+        assert_eq!(
+            merge_repaint_at(Some(cursor), idle, Some(presented_at)),
+            Some(cursor)
+        );
     }
 }

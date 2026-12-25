@@ -143,6 +143,21 @@ fn due_visible_wake(
     }
 }
 
+fn merge_repaint_at(
+    existing: Option<Instant>,
+    incoming: Instant,
+    last_presented_at: Option<Instant>,
+) -> Option<Instant> {
+    let existing = existing.filter(|t| last_presented_at.is_none_or(|p| *t > p));
+    let incoming = Some(incoming).filter(|t| last_presented_at.is_none_or(|p| *t > p));
+    match (existing, incoming) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 fn throttle_visible_repaint_at(when: Instant, now: Instant) -> Instant {
     when.max(visible_redraw_deadline(now))
 }
@@ -386,4 +401,51 @@ fn already_presented_this_iteration_does_not_request_redraw_without_input() {
     );
     assert!(!wake.request_redraw);
     assert!(!wake.present_full);
+}
+
+#[test]
+fn merge_repaint_at_ignores_stale_due_instant_after_present() {
+    let base = Instant::now();
+    let due_before_redraw = base;
+    let presented_at = base + Duration::from_millis(1);
+    let next_idle = presented_at + Duration::from_secs(5);
+    assert_eq!(
+        merge_repaint_at(Some(due_before_redraw), next_idle, Some(presented_at)),
+        Some(next_idle)
+    );
+    assert_eq!(
+        merge_repaint_at(Some(presented_at), next_idle, Some(presented_at)),
+        Some(next_idle)
+    );
+}
+
+#[test]
+fn merge_repaint_at_ignores_stale_incoming_user_event_before_present() {
+    let base = Instant::now();
+    let stale_user_event = base;
+    let presented_at = base + Duration::from_millis(1);
+    let existing_idle = presented_at + Duration::from_secs(5);
+    assert_eq!(
+        merge_repaint_at(Some(existing_idle), stale_user_event, Some(presented_at)),
+        Some(existing_idle)
+    );
+    assert_eq!(
+        merge_repaint_at(None, stale_user_event, Some(presented_at)),
+        None
+    );
+}
+
+#[test]
+fn merge_repaint_at_keeps_earlier_future_request() {
+    let presented_at = Instant::now();
+    let idle = presented_at + Duration::from_secs(5);
+    let cursor = presented_at + Duration::from_millis(265);
+    assert_eq!(
+        merge_repaint_at(Some(idle), cursor, Some(presented_at)),
+        Some(cursor)
+    );
+    assert_eq!(
+        merge_repaint_at(Some(cursor), idle, Some(presented_at)),
+        Some(cursor)
+    );
 }

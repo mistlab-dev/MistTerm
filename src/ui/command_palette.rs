@@ -480,7 +480,6 @@ fn paint_row(
     let row_h = theme.font_size_normal() + theme.spacing_md();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width.max(1.0), row_h), egui::Sense::click());
     if selected || resp.hovered() {
-        ui.ctx().request_repaint();
         let fill = if selected {
             theme.bg_selected_color()
         } else {

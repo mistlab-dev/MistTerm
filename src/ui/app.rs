@@ -3316,8 +3316,10 @@ impl MistTermApp {
         let (tx, rx) = std::sync::mpsc::channel::<ChatEvent>();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_thread = cancel.clone();
+        let ctx_wake = ctx.clone();
         std::thread::spawn(move || {
             run_chat_with_key(&ai_settings, &api_key, &messages, &cancel_thread, &tx, true, None);
+            ctx_wake.request_repaint();
         });
         self.pending_postmortem_rx = Some((rx, cancel, host, date, references, String::new()));
         // 生成中也打开右抽屉，显示「正在生成…」占位（#67：抽屉内嵌，非 modal）。
@@ -3352,7 +3354,7 @@ impl MistTermApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.pending_postmortem_rx =
                         Some((rx, cancel, host, date, references, acc));
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(100));
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -10982,9 +10984,15 @@ impl eframe::App for MistTermApp {
         // 须在所有 UI(含终端 IME 框)画完之后。
         self.finish_terminal_copy_shortcut(ctx);
 
-        // 事件优先：获焦 / 解除遮挡立刻重绘；平台不报这些事件时才靠长间隔兜底。
+        // 事件优先：获焦 / 解除遮挡立刻重绘；窗口完全遮挡或最小化时不再定时整窗重绘。
         self.poll_viewport_visibility_repaint(ctx);
-        ctx.request_repaint_after(IDLE_SELF_HEAL_REPAINT);
+        let viewport_occluded_or_minimized = ctx.input(|i| {
+            let v = i.viewport();
+            v.occluded.unwrap_or(false) || v.minimized.unwrap_or(false)
+        });
+        if !viewport_occluded_or_minimized {
+            ctx.request_repaint_after(IDLE_SELF_HEAL_REPAINT);
+        }
     }
 }
 
