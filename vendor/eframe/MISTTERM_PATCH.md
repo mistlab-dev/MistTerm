@@ -119,3 +119,30 @@ does not bypass the 16ms floor, including by `request_redraw`; mid-batch and
 present; `about_to_wait` may present but must not queue another redraw;
 unconsumed click/key input after a present still gets a trailing Full) without
 a compositor.
+
+## #571 Idle 45-60fps repaint loop fix
+
+Previously, when `new_events` or mid-batch `handle_event_result` called
+`request_window_redraw`, it also wrote `Instant::now()` back into
+`windows_next_repaint_times` so `about_to_wait` would Full-present if
+`RedrawRequested` was withheld. When `RedrawRequested` *did* arrive in the
+same iteration, `mark_presented` left that stale `Instant::now()` in
+`windows_next_repaint_times`, and `EventResult::RepaintAt` merged the app's
+real next delay (e.g. 265ms cursor blink or 5s idle self-heal) with
+`min(stale_now, future)`, swallowing the long delay and turning every visible
+idle window (foreground or background) into a permanent 16ms (45-60fps) loop.
+
+Fix:
+- Track the same-iteration withheld-`RedrawRequested` fallback in a dedicated
+  `windows_pending_fallback_present: HashSet<WindowId>` instead of writing
+  `Instant::now()` into `windows_next_repaint_times`. `mark_presented` clears
+  it when `RedrawRequested` arrives, and `about_to_wait` drains it if
+  `RedrawRequested` was withheld, preserving first-screen / keypress / ZMODEM
+  timely rendering on both X11/macOS and Wayland.
+- Record `windows_last_presented_at` in `mark_presented`, clear any
+  `windows_next_repaint_times` entry `<= presented_at`, and merge
+  `EventResult::RepaintAt` via `merge_repaint_at` which ignores stale instants
+  `<= last_presented_at`.
+- Track `WindowEvent::Occluded` in `windows_occluded` so completely occluded
+  windows use the hidden/minimized 100ms throttle (with `.max(next_paint)`
+  instead of `.min(next_paint)`) and immediately repaint when uncovered.

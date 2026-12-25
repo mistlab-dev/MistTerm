@@ -565,6 +565,10 @@ pub struct TerminalView {
     /// `set_style` / 图集重建后，跳过若干帧再缓存 galley。
     /// 第一帧排出的 mesh UV 可能仍指向旧图集，缓存后浅色主题会整屏空白直到点击。
     galley_cache_holdoff_frames: u8,
+    /// 字形缓存/图集未就绪时的 16ms 重试计数，设上限防止异常字体/主题下死循环。
+    galley_retry_count: u8,
+    /// 上一帧是否显示常驻断开条，用于仅在显隐状态变化时补绘一帧。
+    prev_shows_disconnect_banner: bool,
     /// 上一帧字体图集尺寸；变化时丢弃已缓存 galley（UV 失效）。
     last_font_atlas_size: Option<[usize; 2]>,
     /// 诊断：最早一条未绘制输出的到达时刻（µs，见 ssh::manager::probe_now_us）。
@@ -965,9 +969,11 @@ impl TerminalView {
         ui.scope_builder(egui::UiBuilder::new().max_rect(ime_rect), |ui| {
             ui.set_min_size(egui::vec2(ime_rect.width().max(8.0), ime_rect.height().max(cell_h)));
             ui.visuals_mut().override_text_color = Some(egui::Color32::TRANSPARENT);
-            // 勿绘制 TextEdit 竖线光标；终端仅用下方块状光标 + 本框仅向 winit 报告 IME 位置
+            // 勿绘制 TextEdit 竖线光标；终端仅用下方块状光标 + 本框仅向 winit 报告 IME 位置。
+            // 同时关闭 TextEdit 自身的光标闪烁调度，避免失焦/空闲时仍每 0.5s 唤醒重绘。
             ui.visuals_mut().text_cursor.stroke =
                 egui::Stroke::new(0.0, egui::Color32::TRANSPARENT);
+            ui.visuals_mut().text_cursor.blink = false;
             ui.add(
                 egui::TextEdit::singleline(&mut self.ime_capture)
                     .id(ime_id)
@@ -1253,6 +1259,8 @@ impl TerminalView {
             vt_visual_generation: 0,
             visual_layout_cache: None,
             galley_cache_holdoff_frames: 0,
+            galley_retry_count: 0,
+            prev_shows_disconnect_banner: false,
             last_font_atlas_size: None,
             repaint_probe_received_us: None,
             repaint_probe_cache_hit: false,
@@ -2578,9 +2586,19 @@ impl TerminalView {
                 self.terminal_focused,
             );
         }
+        let (window_focused, window_occluded_or_minimized) = ui.ctx().input(|i| {
+            let v = i.viewport();
+            let focused = i.focused || v.focused.unwrap_or(false);
+            let occluded_or_min = v.occluded.unwrap_or(false) || v.minimized.unwrap_or(false);
+            (focused, occluded_or_min)
+        });
+        let window_in_background = !window_focused || window_occluded_or_minimized;
+
         let terminal_dirty = self.pump_ssh_messages(theme);
-        if self.shows_persistent_disconnect_banner() {
-            // 横幅在本帧 show() 之前已排过版，再要一帧才能画出来。
+        let shows_disconnect_banner = self.shows_persistent_disconnect_banner();
+        if shows_disconnect_banner != self.prev_shows_disconnect_banner {
+            self.prev_shows_disconnect_banner = shows_disconnect_banner;
+            // 横幅在本帧 show() 之前已排过版，仅在显隐状态变化时再要一帧同步画出来或收起。
             ui.ctx().request_repaint();
         }
         self.flush_paste_queue(ui.ctx());
@@ -2633,28 +2651,47 @@ impl TerminalView {
             self.capture_inline_input(ui);
         }
         if self.connected {
-            // ZMODEM 上传时 PTY 回包经 UI 旁路进 lrzsz；须高频重绘以免 `mpsc` 积压导致「等 ZACK」式卡顿。
+            // ZMODEM 上传时 PTY 回包经 UI 旁路进 lrzsz；前台保持高频重绘以免 `mpsc` 积压，
+            // 窗口失焦或遮挡时按 ≥100ms 降频。
             if self.lrzsz.is_upload_pty_capture() {
-                ui.ctx().request_repaint();
+                if window_in_background {
+                    ui.ctx().request_repaint_after(Self::terminal_active_repaint_delay(
+                        true,
+                        Duration::from_millis(16),
+                    ));
+                } else {
+                    ui.ctx().request_repaint();
+                }
             }
             // #442：ZMODEM 接收（sz）时同样须持续重绘——进度事件进 channel 后
             // 只在帧内被处理；UI 睡着时事件堆积无人唤醒，直到下一次按键。
             // （上传侧早有此分支，接收侧漏了。）
             if self.lrzsz.is_active() {
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                ui.ctx().request_repaint_after(Self::terminal_active_repaint_delay(
+                    window_in_background,
+                    Duration::from_millis(16),
+                ));
             } else if terminal_dirty || self.repaint_probe_received_us.is_some() {
                 // 仅有输出、队列未排空、或本帧输出还没画出来时拉高帧率(top/vim/yes、ZMODEM 以外的脏屏)。
-                // 探针在画完这一帧后清掉（见下方），空闲不再停在 33ms。
+                // 探针在画完这一帧后清掉（见下方），空闲不再停在 33ms；后台/遮挡时降频到 ≥100ms。
                 // 空闲聚焦靠光标下一相位重绘；egui 取本帧最短的 request，故这里的 33ms 短于相位等待。
-                ui.ctx().request_repaint_after(Duration::from_millis(
-                    crate::terminal::style::TERMINAL_LIVE_REPAINT_MS,
+                ui.ctx().request_repaint_after(Self::terminal_active_repaint_delay(
+                    window_in_background,
+                    Duration::from_millis(crate::terminal::style::TERMINAL_LIVE_REPAINT_MS),
                 ));
             } else if self.wants_initial_prompt_repaint(Instant::now()) {
                 // Connected 之后提示符常在下一两个分片才到。若这一帧还没画出
                 // 可见字形，不能把唤醒完全交给 SSH 线程的 request_repaint：
-                // 漏一次就会整屏深色直到按键。
-                ui.ctx().request_repaint();
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                // 漏一次就会整屏深色直到按键。后台/遮挡时按 ≥100ms 降频。
+                if window_in_background {
+                    ui.ctx().request_repaint_after(Self::terminal_active_repaint_delay(
+                        true,
+                        Duration::from_millis(16),
+                    ));
+                } else {
+                    ui.ctx().request_repaint();
+                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                }
             }
         }
 
@@ -2772,6 +2809,7 @@ impl TerminalView {
                             }
                             self.galley_cache_holdoff_frames =
                                 self.galley_cache_holdoff_frames.max(1);
+                            self.galley_retry_count = 0;
                         }
                         self.last_font_atlas_size = Some(atlas_size);
                     }
@@ -2919,9 +2957,22 @@ impl TerminalView {
                                     holdoff,
                                 ) {
                                     c.galley = Some(g.clone());
-                                } else if has_printable || holdoff {
-                                    ui.ctx().request_repaint();
-                                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                    self.galley_retry_count = 0;
+                                } else if (has_printable || holdoff)
+                                    && self.galley_retry_count < Self::MAX_GALLEY_RETRY_FRAMES
+                                {
+                                    self.galley_retry_count += 1;
+                                    if window_in_background {
+                                        ui.ctx().request_repaint_after(
+                                            Self::terminal_active_repaint_delay(
+                                                true,
+                                                Duration::from_millis(16),
+                                            ),
+                                        );
+                                    } else {
+                                        ui.ctx().request_repaint();
+                                        ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                    }
                                 }
                             }
                             g
@@ -2965,8 +3016,17 @@ impl TerminalView {
                                         contrasts,
                                     );
                                 }
-                                ui.ctx().request_repaint();
-                                ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                if window_in_background {
+                                    ui.ctx().request_repaint_after(
+                                        Self::terminal_active_repaint_delay(
+                                            true,
+                                            Duration::from_millis(16),
+                                        ),
+                                    );
+                                } else {
+                                    ui.ctx().request_repaint();
+                                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                }
                             }
                         }
                     }
@@ -3237,7 +3297,6 @@ impl TerminalView {
                                 }
                                 if hover_link.is_some() {
                                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    ui.ctx().request_repaint();
                                 }
                             }
                             let ime_id = response.id.with("terminal_ime");
@@ -3276,11 +3335,14 @@ impl TerminalView {
                             // 预编辑叠在同一格上，实心块会盖住第一个字形。
                             // 空闲（无选区、无 IME）只等到下一相位，禁止固定 60ms。
                             // VTE 脏数据 / ZMODEM 在本帧更早请求了更短的间隔，egui 取最短值。
-                            if self.terminal_focused
-                                && !terminal_search_open
-                                && self.selection.is_empty()
-                                && self.ime_preedit.is_empty()
-                            {
+                            if Self::should_blink_terminal_cursor(
+                                self.terminal_focused,
+                                window_focused,
+                                window_occluded_or_minimized,
+                                terminal_search_open,
+                                self.selection.is_empty(),
+                                self.ime_preedit.is_empty(),
+                            ) {
                                 let t = ui.input(|i| i.time);
                                 if cursor_blink_phase(t) == 0 {
                                     if let Some(cur) = self.terminal.viewport_cursor() {
@@ -4744,7 +4806,9 @@ impl TerminalView {
             self.append_offline_bytes(normalized.as_bytes());
         }
         self.flush_disconnect_input_toast(ui.ctx());
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
+        if self.disconnect_input_toast_armed || self.pending_toast_info.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
     }
 
     /// #177：到点执行连接后恢复命令（会话显式配置，默认空不执行）。
@@ -6696,6 +6760,37 @@ impl TerminalView {
 
     /// SSH 首屏提示符尚未画出时，在连接后的短窗口内持续唤醒重绘。
     const INITIAL_PROMPT_PAINT_GRACE: Duration = Duration::from_secs(8);
+    /// 字形缓存/字体图集未就绪时的最大 16ms 重试帧数，避免异常字体/主题下死循环。
+    const MAX_GALLEY_RETRY_FRAMES: u8 = 16;
+    /// 窗口失焦或遮挡时，活跃输出 / ZMODEM / 首屏重试的最低重绘间隔。
+    const BACKGROUND_ACTIVE_REPAINT_MIN: Duration = Duration::from_millis(100);
+
+    pub(crate) fn should_blink_terminal_cursor(
+        terminal_focused: bool,
+        window_focused: bool,
+        window_occluded_or_minimized: bool,
+        terminal_search_open: bool,
+        selection_empty: bool,
+        ime_preedit_empty: bool,
+    ) -> bool {
+        terminal_focused
+            && window_focused
+            && !window_occluded_or_minimized
+            && !terminal_search_open
+            && selection_empty
+            && ime_preedit_empty
+    }
+
+    pub(crate) fn terminal_active_repaint_delay(
+        window_in_background: bool,
+        foreground_delay: Duration,
+    ) -> Duration {
+        if window_in_background {
+            foreground_delay.max(Self::BACKGROUND_ACTIVE_REPAINT_MIN)
+        } else {
+            foreground_delay
+        }
+    }
 
     pub fn wants_initial_prompt_repaint(&self, now: Instant) -> bool {
         Self::should_keep_awaiting_initial_prompt(
@@ -6812,6 +6907,7 @@ impl TerminalView {
         // 若把第一帧的 galley 写进缓存，UV 会指向已废弃的图集：下划线和光标仍在
         // 正确位置，字形却采样到空纹素，浅色主题下表现为整屏空白，直到点击重排。
         self.galley_cache_holdoff_frames = 2;
+        self.galley_retry_count = 0;
     }
 
     pub fn take_pending_toast_error(&mut self) -> Option<String> {
@@ -9276,5 +9372,44 @@ mod ssh_drain_without_show_tests {
         view.initial_prompt_painted = false;
         assert!(view.should_reuse_visual_layout_cache(true));
         assert!(!view.should_reuse_visual_layout_cache(false));
+    }
+
+    #[test]
+    fn cursor_blink_stops_when_window_unfocused_or_occluded() {
+        assert!(TerminalView::should_blink_terminal_cursor(
+            true, true, false, false, true, true
+        ));
+        // Unfocused OS window must not blink or schedule cursor phase repaints.
+        assert!(!TerminalView::should_blink_terminal_cursor(
+            true, false, false, false, true, true
+        ));
+        // Occluded or minimized window must not blink.
+        assert!(!TerminalView::should_blink_terminal_cursor(
+            true, true, true, false, true, true
+        ));
+    }
+
+    #[test]
+    fn background_active_repaint_is_throttled_to_at_least_100ms() {
+        assert_eq!(
+            TerminalView::terminal_active_repaint_delay(false, Duration::from_millis(16)),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            TerminalView::terminal_active_repaint_delay(false, Duration::from_millis(33)),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            TerminalView::terminal_active_repaint_delay(true, Duration::from_millis(16)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            TerminalView::terminal_active_repaint_delay(true, Duration::from_millis(33)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            TerminalView::terminal_active_repaint_delay(true, Duration::from_millis(250)),
+            Duration::from_millis(250)
+        );
     }
 }

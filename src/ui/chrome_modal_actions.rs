@@ -135,9 +135,6 @@ fn paint_modal_danger_button(ui: &mut Ui, theme: &Theme, label: &str) -> Respons
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
     if hovered || pressed {
-        ui.ctx().request_repaint();
-    }
-    if hovered || pressed {
         ui.painter().rect_filled(
             rect,
             rounding,

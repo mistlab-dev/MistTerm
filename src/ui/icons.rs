@@ -261,9 +261,6 @@ pub fn icon_hit_button_revealed(
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(hit), Sense::click());
     let active = revealed && (response.hovered() || response.is_pointer_button_down_on());
-    if active {
-        ui.ctx().request_repaint();
-    }
     if revealed && (response.hovered() || response.is_pointer_button_down_on()) {
         let fill = if response.is_pointer_button_down_on() {
             pressed_fill

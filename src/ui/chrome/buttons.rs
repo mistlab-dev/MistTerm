@@ -190,9 +190,6 @@ pub fn panel_header_new_button_with_label_h(
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let hovered = response.hovered();
         let pressed = response.is_pointer_button_down_on();
-        if hovered || pressed {
-            ui.ctx().request_repaint();
-        }
         let (fill, icon_color, _) = primary_control_button_colors(theme, true, hovered, pressed);
         ui.painter()
             .rect(rect, rounding, fill, egui::Stroke::NONE, egui::StrokeKind::Middle);
@@ -297,9 +294,6 @@ pub fn panel_sort_chip(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    if hovered || pressed {
-        ui.ctx().request_repaint();
-    }
     let fill = if theme.uses_modern_palette() {
         if pressed {
             theme.color_widget_active_fill()
@@ -432,7 +426,6 @@ pub fn panel_caption_link_with_hover(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     if hovered {
-        ui.ctx().request_repaint();
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
@@ -477,9 +470,6 @@ pub(crate) fn text_hit_button(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    if hovered || pressed {
-        ui.ctx().request_repaint();
-    }
     // 暗夜常态也画浅底+描边，避免「导入」等像纯文字链接。
     let fill = if pressed {
         theme.accent_alpha(51)
@@ -749,9 +739,6 @@ pub(crate) fn paint_control_button_sized(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    if hovered || pressed {
-        ui.ctx().request_repaint();
-    }
 
     let stroke = match variant {
         ControlButtonVariant::Primary => egui::Stroke::NONE,
@@ -852,9 +839,6 @@ pub(crate) fn paint_icon_only_button_at(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
-    if hovered || pressed {
-        ui.ctx().request_repaint();
-    }
 
     let stroke = match variant {
         ControlButtonVariant::Primary => egui::Stroke::NONE,
