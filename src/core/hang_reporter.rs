@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 默认阈值：主线程约 3 秒无心跳视为疑似卡顿。
+/// 默认阈值：主线程在处理帧/事件时约 3 秒未回到空闲等待，视为疑似卡顿。
 /// 过短（1s 内）易被 FileDialog/短暂 GC 误报；过长（>5s）不利定位。业界桌面诊断常见 2–5s。
+/// 事件循环按计划休眠（空闲 5 秒兜底、失焦、遮挡、最小化）不算卡顿。
 const DEFAULT_HANG_THRESHOLD_MS: u64 = 3_000;
 /// watchdog 检查间隔（不必过密）。
 const DEFAULT_POLL_MS: u64 = 500;
@@ -20,6 +21,8 @@ const DEFAULT_POLL_MS: u64 = 500;
 const STACK_SAMPLE_SECS: u32 = 2;
 /// 栈文件单个可达数百 KB，只保留最近若干份。
 const MAX_STACK_SAMPLES: usize = 10;
+/// JSON 卡顿报告同样只保留最近若干份，避免误报或反复卡顿无限堆积。
+const MAX_HANG_REPORTS: usize = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HangSnapshot {
@@ -103,6 +106,10 @@ impl HangReporter {
     }
 
     /// 每帧调用：刷新主线程心跳时间戳。
+    ///
+    /// 看门狗在原生事件循环已经启动后，改看事件循环是否卡在帧/事件处理中，
+    /// 不再把「空闲时按计划不重绘」当成心跳丢失。心跳仍保留，供事件循环
+    /// 尚未启动、或非原生路径回退使用。
     pub fn heartbeat(&self) {
         self.inner
             .last_heartbeat_ms
@@ -141,16 +148,69 @@ fn spawn_watchdog(inner: Arc<Inner>) {
         });
 }
 
-fn check_and_dump_if_hung(inner: &Inner) {
-    let now = now_unix_ms();
-    let last = inner.last_heartbeat_ms.load(Ordering::Relaxed);
-    let stale_for_ms = now.saturating_sub(last);
-    if stale_for_ms < inner.threshold_ms {
-        return;
+/// 事件循环存活状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventLoopLiveness {
+    /// 原生事件循环尚未开始处理事件：回退到绘制心跳。
+    NotStarted,
+    /// 正在 OS 等待中，没有正在执行的帧或事件。空闲、失焦、遮挡、最小化都走这里。
+    Idle,
+    /// 正在处理事件或绘制，值为该段忙碌开始的 unix ms。
+    Busy { since_ms: u64 },
+}
+
+fn current_event_loop_liveness() -> EventLoopLiveness {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match eframe::event_loop_busy_since_ms() {
+            None => EventLoopLiveness::NotStarted,
+            Some(0) => EventLoopLiveness::Idle,
+            Some(since_ms) => EventLoopLiveness::Busy { since_ms },
+        }
     }
-    // 同一轮卡顿仅写一次：心跳恢复并再次停滞时才会产生下一条。
+    #[cfg(target_arch = "wasm32")]
+    {
+        EventLoopLiveness::NotStarted
+    }
+}
+
+/// 是否应报告卡顿，以及用于去重的“本轮停滞起点”。
+///
+/// 空闲等待返回 `None`。忙碌超过阈值，或事件循环尚未启动且绘制心跳超时，才报告。
+fn suspected_hang_origin(
+    liveness: EventLoopLiveness,
+    last_heartbeat_ms: u64,
+    now_ms: u64,
+    threshold_ms: u64,
+) -> Option<(u64, u64)> {
+    let origin = match liveness {
+        EventLoopLiveness::Idle => return None,
+        EventLoopLiveness::Busy { since_ms } => since_ms,
+        EventLoopLiveness::NotStarted => last_heartbeat_ms,
+    };
+    let stale_for_ms = now_ms.saturating_sub(origin);
+    if stale_for_ms < threshold_ms {
+        None
+    } else {
+        Some((origin, stale_for_ms))
+    }
+}
+
+fn check_and_dump_if_hung(inner: &Inner) {
+    check_and_dump_if_hung_with(inner, current_event_loop_liveness());
+}
+
+fn check_and_dump_if_hung_with(inner: &Inner, liveness: EventLoopLiveness) {
+    let now = now_unix_ms();
+    let last_heartbeat = inner.last_heartbeat_ms.load(Ordering::Relaxed);
+    let Some((origin, stale_for_ms)) =
+        suspected_hang_origin(liveness, last_heartbeat, now, inner.threshold_ms)
+    else {
+        return;
+    };
+    // 同一轮卡顿仅写一次：忙碌结束并再次停滞时才会产生下一条。
     let last_reported = inner.last_reported_heartbeat_ms.load(Ordering::Relaxed);
-    if last_reported == last {
+    if last_reported == origin {
         return;
     }
     let mut report = build_report(inner, now, stale_for_ms);
@@ -172,7 +232,7 @@ fn check_and_dump_if_hung(inner: &Inner) {
     );
     inner
         .last_reported_heartbeat_ms
-        .store(last, Ordering::Relaxed);
+        .store(origin, Ordering::Relaxed);
 }
 
 fn build_report(inner: &Inner, now: u64, stale_for_ms: u64) -> HangReport {
@@ -275,7 +335,33 @@ fn write_report(report: &HangReport) -> Result<PathBuf, String> {
         .map_err(|e| format!("serialize hang report failed: {e}"))?;
     fs::write(&path, bytes)
         .map_err(|e| format!("write hang report failed ({}): {e}", path.display()))?;
+    prune_hang_reports(&dir, MAX_HANG_REPORTS);
     Ok(path)
+}
+
+fn prune_hang_reports(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut reports: Vec<(u64, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ts = name
+                .strip_prefix("hang-")?
+                .strip_suffix(".json")?
+                .parse::<u64>()
+                .ok()?;
+            Some((ts, e.path()))
+        })
+        .collect();
+    if reports.len() <= keep {
+        return;
+    }
+    reports.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    for (_, path) in reports.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -491,5 +577,104 @@ mod tests {
         drop(reporter);
         // If we got here without deadlock/panic, Drop's stop=true fired
         // correctly (the watchdog thread's next loop iteration exits).
+    }
+
+    #[test]
+    fn idle_event_loop_is_not_a_hang_even_after_long_sleep() {
+        // 5s fallback, >10s minimized/occluded: loop is idle, no report.
+        let now = 100_000;
+        assert_eq!(
+            suspected_hang_origin(EventLoopLiveness::Idle, 0, now, 3_000),
+            None
+        );
+        assert_eq!(
+            suspected_hang_origin(EventLoopLiveness::Idle, now - 5_000, now, 3_000),
+            None
+        );
+        assert_eq!(
+            suspected_hang_origin(EventLoopLiveness::Idle, now - 30_000, now, 3_000),
+            None
+        );
+    }
+
+    #[test]
+    fn busy_event_loop_past_threshold_is_still_a_hang() {
+        let now = 50_000;
+        let since = now - 3_500;
+        assert_eq!(
+            suspected_hang_origin(
+                EventLoopLiveness::Busy { since_ms: since },
+                now,
+                now,
+                3_000
+            ),
+            Some((since, 3_500))
+        );
+        // Still inside the threshold: not yet a hang.
+        assert_eq!(
+            suspected_hang_origin(
+                EventLoopLiveness::Busy { since_ms: now - 1_000 },
+                0,
+                now,
+                3_000
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn before_event_loop_starts_stale_heartbeat_is_a_hang() {
+        let now = 20_000;
+        let last = now - 4_000;
+        assert_eq!(
+            suspected_hang_origin(EventLoopLiveness::NotStarted, last, now, 3_000),
+            Some((last, 4_000))
+        );
+    }
+
+    #[test]
+    fn idle_liveness_does_not_mark_a_report() {
+        let inner = fresh_inner(10, 1);
+        let past_ts = now_unix_ms().saturating_sub(30_000);
+        inner.last_heartbeat_ms.store(past_ts, Ordering::Relaxed);
+        check_and_dump_if_hung_with(&inner, EventLoopLiveness::Idle);
+        assert_eq!(
+            inner.last_reported_heartbeat_ms.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn busy_liveness_marks_a_report_when_stuck() {
+        let inner = fresh_inner(10, 1);
+        let since = now_unix_ms().saturating_sub(1_000);
+        check_and_dump_if_hung_with(&inner, EventLoopLiveness::Busy { since_ms: since });
+        assert_eq!(
+            inner.last_reported_heartbeat_ms.load(Ordering::Relaxed),
+            since
+        );
+    }
+
+    #[test]
+    fn prune_hang_reports_keeps_newest_json_only() {
+        let dir = tempfile::tempdir().unwrap();
+        for ts in [100u64, 300, 200, 500, 400] {
+            fs::write(dir.path().join(format!("hang-{ts}.json")), b"{}").unwrap();
+        }
+        fs::write(dir.path().join("hang-999.sample.txt"), b"x").unwrap();
+        prune_hang_reports(dir.path(), 2);
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                "hang-400.json".to_string(),
+                "hang-500.json".to_string(),
+                "hang-999.sample.txt".to_string(),
+            ]
+        );
     }
 }
